@@ -428,12 +428,19 @@ class EarlyExitEvaluator:
         threshold: float = 0.8,
         exit_thresholds: Optional[Dict[int, float]] = None,
         temperatures: Optional[Dict[int, float]] = None,
-        max_samples: int = 32,
+        max_samples: Optional[int] = None,
         warmup_samples: int = 3,
+        benchmark_vanilla: bool = True,
+        vanilla_backbone_name: str = "microsoft/layoutlmv3-base",
+        num_classes: int = 16,
     ) -> Dict[str, Any]:
         """
-        Benchmark real wall-clock inference latency (ms/sample) comparing full 12-layer forward
-        vs true Anytime Early Exit stopping intermediate Transformer layers.
+        Benchmark real wall-clock inference latency (ms/sample) comparing:
+          1. Vanilla `LayoutLMv3ForSequenceClassification` (no early-exit heads, optional),
+          2. Full 12-layer forward of the trained EE model (`enable_early_exit=False`),
+          3. True Anytime Early Exit stopping intermediate Transformer layers.
+
+        When `max_samples` is None, benchmarks across the entire dataloader (e.g. all 400 test samples).
         """
         self.model.eval()
         samples: List[Dict[str, torch.Tensor]] = []
@@ -448,20 +455,33 @@ class EarlyExitEvaluator:
                 if batch.get("attention_mask") is not None:
                     item["attention_mask"] = batch["attention_mask"][i : i + 1].to(self.device)
                 samples.append(item)
-                if len(samples) >= max_samples:
+                if max_samples is not None and len(samples) >= max_samples:
                     break
-            if len(samples) >= max_samples:
+            if max_samples is not None and len(samples) >= max_samples:
                 break
 
         if not samples:
-            return {"num_samples": 0, "full_ms_per_sample": 0.0, "ee_ms_per_sample": 0.0, "wall_clock_speedup_percent": 0.0}
+            return {
+                "num_samples": 0,
+                "full_ms_per_sample": 0.0,
+                "ee_ms_per_sample": 0.0,
+                "wall_clock_speedup_percent": 0.0,
+                "speedup_factor_vs_full": 1.0,
+                "vanilla_full_ms_per_sample": None,
+                "wall_clock_speedup_vs_vanilla_percent": None,
+                "speedup_factor_vs_vanilla": None,
+                "exit_head_overhead_ms": None,
+            }
 
         def _sync() -> None:
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
 
-        # Warmup
-        for s in samples[: min(warmup_samples, len(samples))]:
+        n = len(samples)
+        warmup_n = min(warmup_samples, n)
+
+        # Warmup (trained EE model)
+        for s in samples[:warmup_n]:
             with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
                 if self.is_ee_hamed:
                     self.model.set_early_exit_mode(enabled=False)
@@ -469,7 +489,7 @@ class EarlyExitEvaluator:
                 else:
                     _ = self.model(**s, compute_projections=False, compute_logits=True)
 
-        # Full-depth timing
+        # Full-depth timing (trained EE model with early exit disabled)
         _sync()
         t0 = time.perf_counter()
         for s in samples:
@@ -519,17 +539,66 @@ class EarlyExitEvaluator:
         if self.is_ee_hamed:
             self.model.set_early_exit_mode(enabled=False)
 
-        n = len(samples)
         full_ms = full_elapsed_ms / n
         ee_ms = ee_elapsed_ms / n
         speedup_pct = (1.0 - ee_ms / max(full_ms, 1e-9)) * 100.0
-        return {
+        speedup_factor_full = full_ms / max(ee_ms, 1e-9)
+
+        # Optional Vanilla LayoutLMv3-base (No-EE) timing as unbiased 1.0x reference
+        vanilla_full_ms: Optional[float] = None
+        speedup_vs_vanilla_pct: Optional[float] = None
+        speedup_factor_vanilla: Optional[float] = None
+        exit_head_overhead_ms: Optional[float] = None
+        vanilla_error: Optional[str] = None
+
+        if benchmark_vanilla:
+            try:
+                from transformers import LayoutLMv3ForSequenceClassification
+
+                vanilla_model = LayoutLMv3ForSequenceClassification.from_pretrained(
+                    vanilla_backbone_name,
+                    num_labels=num_classes,
+                ).to(self.device)
+                vanilla_model.eval()
+
+                for s in samples[:warmup_n]:
+                    with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
+                        _ = vanilla_model(**s)
+
+                _sync()
+                t2 = time.perf_counter()
+                for s in samples:
+                    with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
+                        _ = vanilla_model(**s)
+                _sync()
+                vanilla_elapsed_ms = (time.perf_counter() - t2) * 1000.0
+
+                vanilla_full_ms = float(vanilla_elapsed_ms / n)
+                speedup_vs_vanilla_pct = float((1.0 - ee_ms / max(vanilla_full_ms, 1e-9)) * 100.0)
+                speedup_factor_vanilla = float(vanilla_full_ms / max(ee_ms, 1e-9))
+                exit_head_overhead_ms = float(full_ms - vanilla_full_ms)
+
+                del vanilla_model
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+            except Exception as exc:
+                vanilla_error = f"Vanilla LayoutLMv3 benchmark skipped ({type(exc).__name__}: {exc})"
+
+        result: Dict[str, Any] = {
             "num_samples": n,
             "full_ms_per_sample": float(full_ms),
             "ee_ms_per_sample": float(ee_ms),
             "wall_clock_speedup_percent": float(speedup_pct),
+            "speedup_factor_vs_full": float(speedup_factor_full),
+            "vanilla_full_ms_per_sample": vanilla_full_ms,
+            "wall_clock_speedup_vs_vanilla_percent": speedup_vs_vanilla_pct,
+            "speedup_factor_vs_vanilla": speedup_factor_vanilla,
+            "exit_head_overhead_ms": exit_head_overhead_ms,
             "exit_distribution": {l: float(exit_counts[l] / n * 100.0) for l in self.exit_layers},
         }
+        if vanilla_error is not None:
+            result["vanilla_error"] = vanilla_error
+        return result
 
     # ==========================================================================
     # 7. FULL EVALUATION PIPELINE + PARETO CURVE VISUALIZATION
@@ -610,7 +679,10 @@ class EarlyExitEvaluator:
         calibrate: bool = True,
         output_dir: Optional[Union[str, Path]] = None,
         benchmark_latency: bool = False,
-        latency_max_samples: int = 32,
+        latency_max_samples: Optional[int] = None,
+        benchmark_vanilla: bool = True,
+        vanilla_backbone_name: str = "microsoft/layoutlmv3-base",
+        num_classes: int = 16,
     ) -> Dict[str, Any]:
         """
         Execute the complete Hamed et al. evaluation protocol:
@@ -695,6 +767,9 @@ class EarlyExitEvaluator:
                 exit_thresholds=heur_thresholds if heur_thresholds is not None else None,
                 temperatures=temperatures,
                 max_samples=latency_max_samples,
+                benchmark_vanilla=benchmark_vanilla,
+                vanilla_backbone_name=vanilla_backbone_name,
+                num_classes=num_classes,
             )
 
         if output_dir is not None:
@@ -728,6 +803,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sweep", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--benchmark_latency", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        "--latency_max_samples",
+        type=int,
+        default=None,
+        help="Số mẫu đo wall-clock latency (mặc định None = đo toàn bộ test set, ví dụ 400 mẫu).",
+    )
+    parser.add_argument(
+        "--benchmark_vanilla",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Đo thêm mốc chuẩn LayoutLMv3ForSequenceClassification thuần (No-EE) làm mẫu số 1.0x.",
+    )
+    parser.add_argument("--vanilla_backbone_name", type=str, default="microsoft/layoutlmv3-base")
     parser.add_argument("--max_samples", type=int, default=None)
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -777,6 +865,10 @@ def main() -> None:
         calibrate=args.calibrate,
         output_dir=args.output_dir,
         benchmark_latency=args.benchmark_latency,
+        latency_max_samples=args.latency_max_samples,
+        benchmark_vanilla=args.benchmark_vanilla,
+        vanilla_backbone_name=args.vanilla_backbone_name,
+        num_classes=args.num_classes,
     )
     print(f"[Model={resolved_type}] Evaluated {report['num_test_samples']} test samples.")
     for l_str, m in report["uncalibrated"]["static"].items():
@@ -793,10 +885,22 @@ def main() -> None:
         )
     if "latency_benchmark" in report:
         lb = report["latency_benchmark"]
-        print(
-            f"  [True Latency] Full={lb['full_ms_per_sample']:.2f}ms -> EE={lb['ee_ms_per_sample']:.2f}ms "
-            f"(Speedup={lb['wall_clock_speedup_percent']:.2f}%)"
+        msg = (
+            f"  [True Latency n={lb['num_samples']}] "
+            f"ModelFull={lb['full_ms_per_sample']:.2f}ms -> EE={lb['ee_ms_per_sample']:.2f}ms "
+            f"(vs ModelFull: {lb['wall_clock_speedup_percent']:.2f}% / {lb['speedup_factor_vs_full']:.2f}x"
         )
+        if lb.get("vanilla_full_ms_per_sample") is not None:
+            msg += (
+                f" | VanillaLayoutLMv3={lb['vanilla_full_ms_per_sample']:.2f}ms -> "
+                f"vs Vanilla: {lb['wall_clock_speedup_vs_vanilla_percent']:.2f}% / "
+                f"{lb['speedup_factor_vs_vanilla']:.2f}x, "
+                f"ExitHeadOverhead={lb['exit_head_overhead_ms']:+.2f}ms"
+            )
+        elif lb.get("vanilla_error"):
+            msg += f" | {lb['vanilla_error']}"
+        msg += ")"
+        print(msg)
     if "artifacts" in report:
         print(f"  Saved report & Pareto plot to: {report['artifacts']['report_json']}")
 
