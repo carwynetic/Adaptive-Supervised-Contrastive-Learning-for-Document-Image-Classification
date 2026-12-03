@@ -1227,3 +1227,192 @@ def test_no_comments_or_docstrings_in_new_files() -> None:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 assert ast.get_docstring(node) is None, f"Docstring found on {node.name} in {fpath}"
+
+
+def test_no_recompute_gradcache_equivalence_and_isolation(tmp_path: Path) -> None:
+    import copy
+    from data_processing.data_processing import get_smooth_labels
+    from model.DIC import DIC
+    from train_test.exp_runner import (
+        _forward_no_recompute_group_view,
+        _run_exp3_no_recompute_direct_step,
+        _run_exp3_no_recompute_gradcache_step,
+        _split_sequential_group_named_params,
+        run_exp3_groupwise,
+        set_seed,
+    )
+    from utils.losses import MultiExitSupConLoss
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    exits_6 = (0, 1, 4, 8, 10, 12)
+    specs_6 = [("group1", -1, 0), ("group2", 0, 1), ("group3", 1, 4), ("group4", 4, 8), ("group5", 8, 10), ("group6", 10, 12)]
+    groups_6 = {gn: (te,) for gn, _, te in specs_6}
+
+    set_seed(321)
+    m_gc = DIC(num_classes=16, exit_layers=exits_6, groups=groups_6).to(dev)
+    m_dir = copy.deepcopy(m_gc).to(dev)
+    m_gc.eval()
+    m_dir.eval()
+
+    part_gc = _split_sequential_group_named_params(m_gc, specs_6)
+    part_dir = _split_sequential_group_named_params(m_dir, specs_6)
+    gp_gc = {gn: [p for _, p in plist] for gn, plist in part_gc.items()}
+    gp_dir = {gn: [p for _, p in plist] for gn, plist in part_dir.items()}
+    opts_gc = {gn: torch.optim.SGD(gp_gc[gn], lr=1e-2) for gn, _, _ in specs_6}
+    opts_dir = {gn: torch.optim.SGD(gp_dir[gn], lr=1e-2) for gn, _, _ in specs_6}
+    scalers_gc = {gn: torch.amp.GradScaler("cuda", enabled=False) for gn, _, _ in specs_6}
+    scalers_dir = {gn: torch.amp.GradScaler("cuda", enabled=False) for gn, _, _ in specs_6}
+    scheds_gc = {gn: torch.optim.lr_scheduler.LambdaLR(opts_gc[gn], lr_lambda=lambda _: 1.0) for gn, _, _ in specs_6}
+    scheds_dir = {gn: torch.optim.lr_scheduler.LambdaLR(opts_dir[gn], lr_lambda=lambda _: 1.0) for gn, _, _ in specs_6}
+    crit = MultiExitSupConLoss(exit_layers=exits_6, temperature=0.1, base_temperature=0.1).to(dev)
+
+    g_in = torch.Generator().manual_seed(99)
+    base_ids = torch.randint(0, 1000, (4, 16), generator=g_in, dtype=torch.long)
+    base_bbox = torch.zeros((4, 16, 4), dtype=torch.long)
+    base_mask = torch.ones((4, 16), dtype=torch.long)
+    base_pix = torch.randn((4, 3, 224, 224), generator=g_in)
+    views_cpu = [
+        {
+            "input_ids": base_ids.clone(),
+            "bbox": base_bbox.clone(),
+            "pixel_values": base_pix + 0.05 * vi * torch.randn((4, 3, 224, 224), generator=g_in),
+            "attention_mask": base_mask.clone(),
+        }
+        for vi in range(4)
+    ]
+    views_dev = [{k: v.to(dev) for k, v in vr.items()} for vr in views_cpu]
+    st = get_smooth_labels(torch.tensor([0, 0, 1, 1]), classid_list=16, smoothing_coeff=0.1).to(dev)
+
+    lv_gc = _run_exp3_no_recompute_gradcache_step(
+        model=m_gc,
+        views_raw=views_cpu,
+        group_specs=specs_6,
+        group_params=gp_gc,
+        opts=opts_gc,
+        scalers=scalers_gc,
+        scheds=scheds_gc,
+        supcon_criterion=crit,
+        soft_targets=st,
+        grad_accum_steps=1,
+        do_step=True,
+        max_grad_norm=1.0,
+        micro_bs=2,
+        use_amp=False,
+        amp_dt=torch.float32,
+        dev=dev,
+    )
+    lv_dir = _run_exp3_no_recompute_direct_step(
+        model=m_dir,
+        views_dev=views_dev,
+        group_specs=specs_6,
+        group_params=gp_dir,
+        opts=opts_dir,
+        scalers=scalers_dir,
+        scheds=scheds_dir,
+        supcon_criterion=crit,
+        soft_targets=st,
+        grad_accum_steps=1,
+        do_step=True,
+        max_grad_norm=1.0,
+        use_amp=False,
+        amp_dt=torch.float32,
+        dev=dev,
+    )
+
+    for l in exits_6:
+        assert math.isclose(lv_gc[l], lv_dir[l], rel_tol=1e-4, abs_tol=1e-4)
+    for k, t_gc in m_gc.state_dict().items():
+        assert torch.allclose(t_gc, m_dir.state_dict()[k], atol=1e-4), f"State mismatch on {k}"
+
+    m_gc.train()
+    m_dir.train()
+    set_seed(777)
+    lv_gc_tr = _run_exp3_no_recompute_gradcache_step(
+        model=m_gc,
+        views_raw=views_cpu,
+        group_specs=specs_6,
+        group_params=gp_gc,
+        opts=opts_gc,
+        scalers=scalers_gc,
+        scheds=scheds_gc,
+        supcon_criterion=crit,
+        soft_targets=st,
+        grad_accum_steps=1,
+        do_step=True,
+        max_grad_norm=1.0,
+        micro_bs=4,
+        use_amp=False,
+        amp_dt=torch.float32,
+        dev=dev,
+    )
+    set_seed(777)
+    lv_dir_tr = _run_exp3_no_recompute_direct_step(
+        model=m_dir,
+        views_dev=views_dev,
+        group_specs=specs_6,
+        group_params=gp_dir,
+        opts=opts_dir,
+        scalers=scalers_dir,
+        scheds=scheds_dir,
+        supcon_criterion=crit,
+        soft_targets=st,
+        grad_accum_steps=1,
+        do_step=True,
+        max_grad_norm=1.0,
+        use_amp=False,
+        amp_dt=torch.float32,
+        dev=dev,
+    )
+    for l in exits_6:
+        assert math.isclose(lv_gc_tr[l], lv_dir_tr[l], rel_tol=1e-4, abs_tol=1e-4)
+    for k, t_gc in m_gc.state_dict().items():
+        assert torch.allclose(t_gc, m_dir.state_dict()[k], atol=1e-4), f"Train state mismatch on {k}"
+
+    for p in m_gc.parameters():
+        p.grad = None
+    for other_name, plist in gp_gc.items():
+        req = other_name == "group6"
+        for p in plist:
+            p.requires_grad = req
+    with torch.no_grad():
+        h_cur = None
+        meta_cur = None
+        for g_idx, (_, prev_e, tgt_e) in enumerate(specs_6[:-1]):
+            _, h_cur, meta_cur = _forward_no_recompute_group_view(
+                m_gc, views_dev[0], h_cur, meta_cur, prev_e, tgt_e, return_next_cache=True
+            )
+    p6, _, _ = _forward_no_recompute_group_view(
+        m_gc, views_dev[0], h_cur, meta_cur, specs_6[-1][1], specs_6[-1][2], return_next_cache=False
+    )
+    p6.sum().backward()
+    for gn in ("group1", "group2", "group3", "group4", "group5"):
+        assert all(p.grad is None for p in gp_gc[gn]), f"Gradient leaked into {gn}"
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in gp_gc["group6"])
+
+    nr_dir = tmp_path / "exp3_no_recompute"
+    p_nr = run_exp3_groupwise(
+        data_dir=tmp_path,
+        output_dir=nr_dir,
+        exit_layers=(0, 1, 4, 8, 10, 12),
+        batch_size=4,
+        n_views=4,
+        micro_batch_size=2,
+        grad_accum_steps=1,
+        epochs=1,
+        epochs_stage2=1,
+        probe_every_n_steps=0,
+        max_samples=4,
+        device=str(dev),
+        use_amp=False,
+        dry_run=True,
+        resume=False,
+        recompute=False,
+    )
+    assert p_nr["config"]["recompute"] is False
+    assert p_nr["config"]["n_views"] == 4
+    assert len(p_nr["epoch_logs"]) == 1
+    assert len(p_nr["stage2_logs"]) == 1
+    assert "val_heuristic_accuracy" in p_nr["stage2_logs"][0]
+    assert (nr_dir / "stage1_best.pt").exists()
+    assert (nr_dir / "model_best.pt").exists()
+    assert (nr_dir / "model_final.pt").exists()

@@ -47,6 +47,7 @@ class Stage1SupConConfig:
     n_views: int = 2
     micro_batch_size: int = 0
     max_run_hours: Optional[float] = None
+    recompute: bool = False
     sampler: str = "pk"
     pk_p: int = 8
     pk_k: int = 2

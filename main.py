@@ -513,6 +513,7 @@ def _run_exp3_from_args(args: argparse.Namespace) -> None:
         n_views=_arg(args, "s1_n_views", None, s1_def.n_views),
         micro_batch_size=_arg(args, "s1_micro_batch_size", None, s1_def.micro_batch_size),
         max_run_hours=_arg(args, "max_run_hours", None, s1_def.max_run_hours),
+        recompute=_arg(args, "s1_recompute", None, s1_def.recompute),
     )
 
 
@@ -678,6 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
     s1_grp.add_argument("--s1_grad_accum_steps", type=int, default=s1_def.grad_accum_steps)
     s1_grp.add_argument("--s1_n_views", type=int, default=s1_def.n_views)
     s1_grp.add_argument("--s1_micro_batch_size", type=int, default=s1_def.micro_batch_size)
+    s1_grp.add_argument("--s1_recompute", action=argparse.BooleanOptionalAction, default=s1_def.recompute)
     s1_grp.add_argument("--s1_sampler", type=str, default=s1_def.sampler, choices=["pk", "random"])
     s1_grp.add_argument("--s1_pk_p", type=int, default=s1_def.pk_p)
     s1_grp.add_argument("--s1_pk_k", type=int, default=s1_def.pk_k)
