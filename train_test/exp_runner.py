@@ -289,10 +289,12 @@ def _create_synthetic_batches(
     is_contrastive: bool,
     seed: int = 42,
     seq_len: int = 32,
+    n_views: int = 2,
 ) -> List[Dict[str, Any]]:
     gen = torch.Generator().manual_seed(seed)
     batches: List[Dict[str, Any]] = []
     num_batches = max(1, (num_samples + batch_size - 1) // batch_size)
+    view_count = max(2, int(n_views))
     for b_idx in range(num_batches):
         cur_bs = min(batch_size, num_samples - b_idx * batch_size)
         if cur_bs < 2:
@@ -302,22 +304,23 @@ def _create_synthetic_batches(
         attention_mask = torch.ones((cur_bs, seq_len), dtype=torch.long)
         bbox = torch.zeros((cur_bs, seq_len, 4), dtype=torch.long)
         if is_contrastive:
-            p1 = torch.randn((cur_bs, 3, 224, 224), generator=gen)
-            p2 = p1 + 0.1 * torch.randn((cur_bs, 3, 224, 224), generator=gen)
+            p_base = torch.randn((cur_bs, 3, 224, 224), generator=gen)
+            views = []
+            for v_idx in range(view_count):
+                pix = p_base if v_idx == 0 else p_base + 0.1 * torch.randn((cur_bs, 3, 224, 224), generator=gen)
+                views.append(
+                    {
+                        "input_ids": input_ids.clone() if v_idx > 0 else input_ids,
+                        "attention_mask": attention_mask.clone() if v_idx > 0 else attention_mask,
+                        "bbox": bbox.clone() if v_idx > 0 else bbox,
+                        "pixel_values": pix,
+                    }
+                )
             batches.append(
                 {
-                    "view1": {
-                        "input_ids": input_ids,
-                        "attention_mask": attention_mask,
-                        "bbox": bbox,
-                        "pixel_values": p1,
-                    },
-                    "view2": {
-                        "input_ids": input_ids.clone(),
-                        "attention_mask": attention_mask.clone(),
-                        "bbox": bbox.clone(),
-                        "pixel_values": p2,
-                    },
+                    "views": views,
+                    "view1": views[0],
+                    "view2": views[1],
                     "labels": labels,
                 }
             )
@@ -349,6 +352,7 @@ def _build_loaders(
     pk_p: int = 4,
     pk_k: int = 2,
     transform: Optional[Any] = None,
+    n_views: int = 2,
 ) -> Tuple[Any, Any]:
     val_bs = eval_batch_size if eval_batch_size is not None else batch_size
     if dry_run:
@@ -360,6 +364,7 @@ def _build_loaders(
             num_classes=num_classes,
             is_contrastive=is_contrastive,
             seed=seed,
+            n_views=n_views,
         )
         val_loader = _create_synthetic_batches(
             num_samples=n_val,
@@ -367,6 +372,7 @@ def _build_loaders(
             num_classes=num_classes,
             is_contrastive=is_contrastive,
             seed=seed + 100,
+            n_views=n_views,
         )
         return train_loader, val_loader
 
@@ -379,6 +385,7 @@ def _build_loaders(
         transform=train_tf,
         is_contrastive=is_contrastive,
         max_samples=max_samples,
+        n_views=n_views,
     )
     val_ds = RVLCDIPCachedDataset(
         data_dir=data_dir,
@@ -386,6 +393,7 @@ def _build_loaders(
         transform=val_tf,
         is_contrastive=is_contrastive,
         max_samples=max_samples,
+        n_views=n_views,
     )
     pin = torch.cuda.is_available()
     worker_init = _SeededWorkerInit(seed) if num_workers > 0 else None
@@ -448,6 +456,44 @@ def _move_view(view: Dict[str, Any], device: torch.device) -> Dict[str, torch.Te
     if view.get("attention_mask") is not None:
         out["attention_mask"] = view["attention_mask"].to(device, non_blocking=True)
     return out
+
+
+def _extract_batch_views(batch: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if "views" in batch and batch["views"]:
+        return list(batch["views"])
+    return [batch["view1"], batch["view2"]]
+
+
+def _slice_move_view(
+    view: Dict[str, Any],
+    start: int,
+    end: int,
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    out: Dict[str, Any] = {
+        "input_ids": view["input_ids"][start:end],
+        "bbox": view["bbox"][start:end],
+        "pixel_values": view["pixel_values"][start:end],
+    }
+    if view.get("attention_mask") is not None:
+        out["attention_mask"] = view["attention_mask"][start:end]
+    return _move_view(out, device)
+
+
+def _select_move_view(
+    view: Dict[str, Any],
+    indices: Sequence[int],
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    idx_t = torch.as_tensor(list(indices), dtype=torch.long)
+    out: Dict[str, Any] = {
+        "input_ids": view["input_ids"][idx_t],
+        "bbox": view["bbox"][idx_t],
+        "pixel_values": view["pixel_values"][idx_t],
+    }
+    if view.get("attention_mask") is not None:
+        out["attention_mask"] = view["attention_mask"][idx_t]
+    return _move_view(out, device)
 
 
 def _evaluate_ee_model(
@@ -552,6 +598,7 @@ def _evaluate_dic_supcon_loss(
     use_amp: bool,
     amp_dtype: torch.dtype,
     eval_seed: int,
+    micro_batch_size: int = 0,
 ) -> Dict[str, Any]:
     saved_rng = _capture_rng_state()
     was_training = model.training
@@ -572,21 +619,38 @@ def _evaluate_dic_supcon_loss(
                     classid_list=num_classes,
                     smoothing_coeff=smoothing_coeff,
                 ).to(device)
-                v1 = _move_view(batch["view1"], device)
-                v2 = _move_view(batch["view2"], device)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp and device.type == "cuda"):
-                    o1 = model(**v1, compute_projections=True, compute_logits=False)
-                    o2 = model(**v2, compute_projections=True, compute_logits=False)
-                p1_f32 = {l: t.float() for l, t in o1.projections_dict.items()}
-                p2_f32 = {l: t.float() for l, t in o2.projections_dict.items()}
-                l_dict = supcon_criterion((p1_f32, p2_f32), soft_targets)
+                views_raw = _extract_batch_views(batch)
+                bsz = int(labels.size(0))
+                chunk_bs = micro_batch_size if (micro_batch_size > 0 and bsz > micro_batch_size) else (16 if bsz > 32 else bsz)
+
+                per_view_proj_f32: List[Dict[int, torch.Tensor]] = []
+                for v_raw in views_raw:
+                    if chunk_bs >= bsz:
+                        v_dev = _move_view(v_raw, device)
+                        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp and device.type == "cuda"):
+                            vo = model(**v_dev, compute_projections=True, compute_logits=False)
+                        per_view_proj_f32.append({l: t.float() for l, t in vo.projections_dict.items()})
+                        del v_dev, vo
+                    else:
+                        chunks_by_layer: Dict[int, List[torch.Tensor]] = {l: [] for l in exit_layers}
+                        for s in range(0, bsz, chunk_bs):
+                            e = min(bsz, s + chunk_bs)
+                            v_sub = _slice_move_view(v_raw, s, e, device)
+                            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp and device.type == "cuda"):
+                                vo = model(**v_sub, compute_projections=True, compute_logits=False)
+                            for l in exit_layers:
+                                chunks_by_layer[l].append(vo.projections_dict[l].float())
+                            del v_sub, vo
+                        per_view_proj_f32.append({l: torch.cat(chunks_by_layer[l], dim=0) for l in exit_layers})
+
+                l_dict = supcon_criterion(tuple(per_view_proj_f32), soft_targets)
                 step_total = 0.0
                 for l in exit_layers:
                     lv = float(l_dict[l].detach().item())
                     per_exit[l] += lv
                     step_total += float(exit_weights[l]) * lv
                 total_loss += step_total
-                del o1, o2, l_dict
+                del per_view_proj_f32, l_dict
     finally:
         model.train(was_training)
         _restore_rng_state(saved_rng)
@@ -929,6 +993,9 @@ def run_exp2_supcon(
     run_stage2_probe: bool = True,
     resume: bool = True,
     stage1_ckpt_for_stage2: str = "best",
+    n_views: int = 2,
+    micro_batch_size: int = 0,
+    max_run_hours: Optional[float] = None,
 ) -> Dict[str, Any]:
     set_seed(seed)
     dev = _resolve_device(device)
@@ -1007,6 +1074,7 @@ def run_exp2_supcon(
         pk_p=pk_p,
         pk_k=pk_k,
         transform=aug_tf,
+        n_views=n_views,
     )
 
     stage1_named_params = [
@@ -1131,6 +1199,7 @@ def run_exp2_supcon(
             use_amp=use_amp,
             amp_dtype=amp_dt,
             eval_seed=seed + 10000,
+            micro_batch_size=micro_batch_size,
         )
         epoch_rec: Dict[str, Any] = {
             "epoch": epoch,
@@ -1147,7 +1216,7 @@ def run_exp2_supcon(
         _save_checkpoint_atomic(
             {
                 "epoch": epoch,
-                "stage1_done": epoch >= epochs,
+                "stage1_done": False,
                 "global_step": global_step,
                 "best_s1_val_loss": best_s1_val_loss,
                 "model_state_dict": model.state_dict(),
@@ -1210,7 +1279,7 @@ def run_exp2_supcon(
             span=landscape_span,
             seed=seed,
         )
-    if not s1_ckpt.exists():
+    if start_epoch <= epochs or not s1_ckpt.exists():
         _save_checkpoint_atomic(
             {
                 "epoch": epochs,
@@ -1229,11 +1298,6 @@ def run_exp2_supcon(
             },
             s1_ckpt,
         )
-    elif landscape is not None:
-        ck_keep = torch.load(s1_ckpt, map_location="cpu", weights_only=False)
-        ck_keep["landscape"] = landscape
-        ck_keep["stage1_done"] = True
-        _save_checkpoint_atomic(ck_keep, s1_ckpt)
 
     stage2_logs: List[Dict[str, Any]] = []
     bs2 = batch_size_stage2 if batch_size_stage2 is not None else batch_size
@@ -1428,11 +1492,16 @@ def _forward_incremental_group_view(
         feat = h[:, 0, :]
     else:
         assert cache is not None
+        rel_pos = cache.get("rel_pos")
+        rel_2d_pos = cache.get("rel_2d_pos")
+        if rel_pos is None or rel_2d_pos is None:
+            with torch.no_grad():
+                rel_pos, rel_2d_pos = bb._compute_rel_pos_biases(cache["pos_ids"], cache["bbox"])
         h = bb.forward_layer_slice(
             cache["h"],
             cache["ext_mask"],
-            cache["rel_pos"],
-            cache["rel_2d_pos"],
+            rel_pos,
+            rel_2d_pos,
             prev_exit,
             target_exit,
             eval_mode=False,
@@ -1447,6 +1516,7 @@ def _recompute_incremental_group_view(
     cache: Optional[Dict[str, Any]],
     prev_exit: int,
     target_exit: int,
+    keep_rel_pos: bool = True,
 ) -> Dict[str, Any]:
     bb = model.backbone
     if target_exit == 0:
@@ -1483,8 +1553,8 @@ def _recompute_incremental_group_view(
             "ext_mask": ext_mask,
             "pos_ids": pos_ids,
             "bbox": bbox,
-            "rel_pos": rel_pos_d,
-            "rel_2d_pos": rel_2d_d,
+            "rel_pos": rel_pos_d if keep_rel_pos else None,
+            "rel_2d_pos": rel_2d_d if keep_rel_pos else None,
         }
     assert cache is not None
     if prev_exit == 0:
@@ -1500,14 +1570,19 @@ def _recompute_incremental_group_view(
             "ext_mask": cache["ext_mask"],
             "pos_ids": cache["pos_ids"],
             "bbox": cache["bbox"],
-            "rel_pos": rel_pos_d,
-            "rel_2d_pos": rel_2d_d,
+            "rel_pos": rel_pos_d if keep_rel_pos else None,
+            "rel_2d_pos": rel_2d_d if keep_rel_pos else None,
         }
+    rel_pos = cache.get("rel_pos")
+    rel_2d_pos = cache.get("rel_2d_pos")
+    if rel_pos is None or rel_2d_pos is None:
+        with torch.no_grad():
+            rel_pos, rel_2d_pos = bb._compute_rel_pos_biases(cache["pos_ids"], cache["bbox"])
     h_new = bb.forward_layer_slice(
         cache["h"],
         cache["ext_mask"],
-        cache["rel_pos"],
-        cache["rel_2d_pos"],
+        rel_pos,
+        rel_2d_pos,
         prev_exit,
         target_exit,
         eval_mode=True,
@@ -1517,9 +1592,121 @@ def _recompute_incremental_group_view(
         "ext_mask": cache["ext_mask"],
         "pos_ids": cache["pos_ids"],
         "bbox": cache["bbox"],
-        "rel_pos": cache["rel_pos"],
-        "rel_2d_pos": cache["rel_2d_pos"],
+        "rel_pos": rel_pos if keep_rel_pos else None,
+        "rel_2d_pos": rel_2d_pos if keep_rel_pos else None,
     }
+
+
+def _cache_transfer(cache: Optional[Dict[str, Any]], device: Union[str, torch.device]) -> Optional[Dict[str, Any]]:
+    if cache is None:
+        return None
+    return {
+        k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+        for k, v in cache.items()
+    }
+
+
+def _capture_micro_rng(device: torch.device) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    return (
+        torch.get_rng_state(),
+        torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    )
+
+
+def _restore_micro_rng(state: Tuple[torch.Tensor, Optional[torch.Tensor]], device: torch.device) -> None:
+    cpu_state, cuda_state = state
+    torch.set_rng_state(cpu_state)
+    if cuda_state is not None and device.type == "cuda":
+        torch.cuda.set_rng_state(cuda_state, device)
+
+
+def _run_exp3_gradcache_group_step(
+    model: DIC,
+    views_raw: Sequence[Dict[str, Any]],
+    caches_cpu: Optional[List[List[Optional[Dict[str, Any]]]]],
+    prev_exit: int,
+    target_exit: int,
+    group_params_list: List[nn.Parameter],
+    g_opt: Any,
+    scaler: torch.amp.GradScaler,
+    sched: Any,
+    supcon_criterion: MultiExitSupConLoss,
+    soft_targets: torch.Tensor,
+    grad_accum_steps: int,
+    do_step: bool,
+    max_grad_norm: float,
+    micro_bs: int,
+    use_amp: bool,
+    amp_dt: torch.dtype,
+    dev: torch.device,
+    need_recompute: bool,
+) -> Tuple[float, Optional[List[List[Optional[Dict[str, Any]]]]]]:
+    bsz = int(soft_targets.size(0))
+    n_views = len(views_raw)
+    chunks: List[Tuple[int, int]] = [(s, min(bsz, s + micro_bs)) for s in range(0, bsz, micro_bs)]
+
+    rng_states: List[List[Tuple[torch.Tensor, Optional[torch.Tensor]]]] = []
+    per_view_projs: List[torch.Tensor] = []
+    with torch.no_grad():
+        for v_idx in range(n_views):
+            v_rngs: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = []
+            v_projs: List[torch.Tensor] = []
+            for c_idx, (s, e) in enumerate(chunks):
+                mv = _slice_move_view(views_raw[v_idx], s, e, dev)
+                mc = _cache_transfer(caches_cpu[v_idx][c_idx], dev) if caches_cpu is not None else None
+                v_rngs.append(_capture_micro_rng(dev))
+                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
+                    p = _forward_incremental_group_view(model, mv, mc, prev_exit, target_exit)
+                v_projs.append(p.float())
+                del mv, mc, p
+            rng_states.append(v_rngs)
+            per_view_projs.append(torch.cat(v_projs, dim=0))
+
+    proj_full = torch.stack(per_view_projs, dim=1).detach().requires_grad_(True)
+    del per_view_projs
+    lv = supcon_criterion.supcon(proj_full, soft_targets)
+    lv_val = float(lv.detach().item())
+    (lv / float(max(1, grad_accum_steps))).backward()
+    z_grads = proj_full.grad.detach()
+    del lv, proj_full
+
+    for v_idx in range(n_views):
+        for c_idx, (s, e) in enumerate(chunks):
+            mv = _slice_move_view(views_raw[v_idx], s, e, dev)
+            mc = _cache_transfer(caches_cpu[v_idx][c_idx], dev) if caches_cpu is not None else None
+            _restore_micro_rng(rng_states[v_idx][c_idx], dev)
+            with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
+                p = _forward_incremental_group_view(model, mv, mc, prev_exit, target_exit)
+            proxy_loss = (p.float() * z_grads[s:e, v_idx]).sum()
+            scaler.scale(proxy_loss).backward()
+            del mv, mc, p, proxy_loss
+    del z_grads, rng_states
+
+    if do_step:
+        scaler.unscale_(g_opt)
+        if max_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(group_params_list, max_grad_norm)
+        scaler.step(g_opt)
+        scaler.update()
+        sched.step()
+        g_opt.zero_grad(set_to_none=True)
+
+    next_caches_cpu: Optional[List[List[Optional[Dict[str, Any]]]]] = None
+    if need_recompute:
+        next_caches_cpu = []
+        for v_idx in range(n_views):
+            v_caches: List[Optional[Dict[str, Any]]] = []
+            for c_idx, (s, e) in enumerate(chunks):
+                mv = _slice_move_view(views_raw[v_idx], s, e, dev)
+                mc = _cache_transfer(caches_cpu[v_idx][c_idx], dev) if caches_cpu is not None else None
+                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
+                    nc_dev = _recompute_incremental_group_view(
+                        model, mv, mc, prev_exit, target_exit, keep_rel_pos=False
+                    )
+                v_caches.append(_cache_transfer(nc_dev, "cpu"))
+                del mv, mc, nc_dev
+            next_caches_cpu.append(v_caches)
+    return lv_val, next_caches_cpu
 
 
 # Source: Exp 3 6-Group Incremental Sequential Recompute SupCon-ST ([0],[1],[4],[8],[10],[12], AIC-Lab Layerwise + SimCLR + ConOSR)
@@ -1575,6 +1762,9 @@ def run_exp3_groupwise(
     run_stage2_probe: bool = True,
     resume: bool = True,
     stage1_ckpt_for_stage2: str = "best",
+    n_views: int = 2,
+    micro_batch_size: int = 0,
+    max_run_hours: Optional[float] = None,
 ) -> Dict[str, Any]:
     set_seed(seed)
     dev = _resolve_device(device)
@@ -1659,6 +1849,7 @@ def run_exp3_groupwise(
         pk_p=pk_p,
         pk_k=pk_k,
         transform=aug_tf,
+        n_views=n_views,
     )
 
     grouped_named = _split_sequential_group_named_params(model, group_specs)
@@ -1697,11 +1888,70 @@ def run_exp3_groupwise(
 
     t0 = time.perf_counter()
     epoch_logs: List[Dict[str, Any]] = []
+    stage2_logs: List[Dict[str, Any]] = []
     global_step = 0
     start_epoch = 1
     best_s1_val_loss = float("inf")
     landscape: Optional[Dict[str, Any]] = None
     elapsed_prior = 0.0
+    max_run_sec = float(max_run_hours) * 3600.0 if (max_run_hours is not None and float(max_run_hours) > 0) else None
+    bs2 = batch_size_stage2 if batch_size_stage2 is not None else batch_size
+
+    def _build_exp3_payload(paused_early: bool = False, paused_stage: Optional[int] = None) -> Dict[str, Any]:
+        wall_time = elapsed_prior + float(time.perf_counter() - t0)
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(dev) / (1024.0 ** 2))
+            if dev.type == "cuda"
+            else 0.0
+        )
+        return {
+            "experiment": "exp3_groupwise",
+            "completed": not paused_early,
+            "paused_early": paused_early,
+            "paused_stage": paused_stage,
+            "config": {
+                "exit_layers": sorted_exits,
+                "groups": {k: list(v) for k, v in groups.items()},
+                "weighting_mode": weighting_mode,
+                "exit_weights": {str(k): v for k, v in exit_weights.items()},
+                "gamma": gamma,
+                "batch_size": batch_size,
+                "grad_accum_steps": grad_accum_steps,
+                "n_views": n_views,
+                "micro_batch_size": micro_batch_size,
+                "max_run_hours": max_run_hours,
+                "sampler": sampler,
+                "pk_p": pk_p,
+                "pk_k": pk_k,
+                "epochs": epochs,
+                "lr": lr,
+                "weight_decay": weight_decay,
+                "exclude_bias_norm": exclude_bias_norm,
+                "warmup_ratio": warmup_ratio,
+                "temperature": temperature,
+                "base_temperature": resolved_base_temp,
+                "smoothing_coeff": smoothing_coeff,
+                "use_lars": use_lars,
+                "lars_eta": lars_eta,
+                "epochs_stage2": epochs_stage2,
+                "batch_size_stage2": bs2,
+                "eval_batch_size": eval_batch_size,
+                "grad_accum_steps_stage2": grad_accum_steps_stage2,
+                "lr_stage2": lr_stage2,
+                "weight_decay_stage2": weight_decay_stage2,
+                "label_smoothing_stage2": label_smoothing_stage2,
+                "use_aug_stage2": use_aug_stage2,
+                "seed": seed,
+                "dry_run": dry_run,
+            },
+            "epoch_logs": epoch_logs,
+            "stage2_logs": stage2_logs,
+            "step_logs": prober.history,
+            "summary": prober.summarize(),
+            "loss_landscape": landscape,
+            "runtime_sec": wall_time,
+            "peak_vram_mb": peak_vram_mb,
+        }
     if resume and s1_ckpt.exists():
         ck1 = torch.load(s1_ckpt, map_location=dev, weights_only=False)
         model.load_state_dict(ck1["model_state_dict"])
@@ -1748,58 +1998,113 @@ def run_exp3_groupwise(
             n_batches += 1
             labels = batch["labels"].to(dev, non_blocking=True)
             soft_targets = get_smooth_labels(labels, classid_list=num_classes, smoothing_coeff=smoothing_coeff).to(dev)
-            v1 = _move_view(batch["view1"], dev)
-            v2 = _move_view(batch["view2"], dev)
+            views_raw = _extract_batch_views(batch)
+            bsz = int(labels.size(0))
+            eff_micro_bs = (
+                int(micro_batch_size)
+                if micro_batch_size > 0
+                else (8 if (bsz > 32 or len(views_raw) > 2) else 0)
+            )
+            use_grad_cache = bool(eff_micro_bs > 0 and (bsz > eff_micro_bs or len(views_raw) > 2))
 
             if probe_every_n_steps > 0 and (global_step == 1 or global_step % probe_every_n_steps == 0):
                 for p in all_stage1_params:
                     p.requires_grad = True
+                probe_cap = min(bsz, max(2, eff_micro_bs) if eff_micro_bs > 0 else 16, 16)
+                if probe_cap < bsz:
+                    stride = max(1, bsz // probe_cap)
+                    probe_idx = list(range(0, bsz, stride))[:probe_cap]
+                    pv1 = _select_move_view(views_raw[0], probe_idx, dev)
+                    pv2 = _select_move_view(views_raw[1], probe_idx, dev)
+                    probe_soft = soft_targets[probe_idx]
+                else:
+                    pv1 = _move_view(views_raw[0], dev)
+                    pv2 = _move_view(views_raw[1], dev)
+                    probe_soft = soft_targets
                 with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
-                    po1 = model(**v1, compute_projections=True, compute_logits=False)
-                    po2 = model(**v2, compute_projections=True, compute_logits=False)
+                    po1 = model(**pv1, compute_projections=True, compute_logits=False)
+                    po2 = model(**pv2, compute_projections=True, compute_logits=False)
                 p1_f32 = {l: t.float() for l, t in po1.projections_dict.items()}
                 p2_f32 = {l: t.float() for l, t in po2.projections_dict.items()}
-                probe_losses = supcon_criterion((p1_f32, p2_f32), soft_targets)
+                probe_losses = supcon_criterion((p1_f32, p2_f32), probe_soft)
                 prober.probe(step=global_step, exit_losses=probe_losses, weights=exit_weights)
-                del po1, po2, probe_losses
+                del pv1, pv2, po1, po2, probe_losses
 
             do_step = (step_idx % max(1, grad_accum_steps) == 0) or (step_idx == total_s1_batches)
             step_loss_sum = 0.0
-            cache_v1: Optional[Dict[str, Any]] = None
-            cache_v2: Optional[Dict[str, Any]] = None
             last_group_idx = len(group_specs) - 1
 
-            for g_idx, (g_name, prev_exit, target_exit) in enumerate(group_specs):
-                g_opt = opts.get(g_name)
-                if g_opt is None:
-                    continue
-                for other_name, plist in group_params.items():
-                    req = other_name == g_name
-                    for p in plist:
-                        p.requires_grad = req
-                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
-                    p1 = _forward_incremental_group_view(model, v1, cache_v1, prev_exit, target_exit)
-                    p2 = _forward_incremental_group_view(model, v2, cache_v2, prev_exit, target_exit)
-                lv = supcon_criterion.supcon(torch.stack([p1.float(), p2.float()], dim=1), soft_targets)
-                lv_val = float(lv.detach().item())
-                running_per_exit[target_exit] += lv_val
-                step_loss_sum += float(exit_weights[target_exit]) * lv_val
-                scalers[g_name].scale(lv / float(max(1, grad_accum_steps))).backward()
-                del p1, p2, lv
-                if do_step:
-                    scalers[g_name].unscale_(g_opt)
-                    if max_grad_norm > 0:
-                        torch.nn.utils.clip_grad_norm_(group_params[g_name], max_grad_norm)
-                    scalers[g_name].step(g_opt)
-                    scalers[g_name].update()
-                    scheds[g_name].step()
-                    g_opt.zero_grad(set_to_none=True)
-                if g_idx < last_group_idx:
+            if use_grad_cache:
+                caches_cpu: Optional[List[List[Optional[Dict[str, Any]]]]] = None
+                for g_idx, (g_name, prev_exit, target_exit) in enumerate(group_specs):
+                    g_opt = opts.get(g_name)
+                    if g_opt is None:
+                        continue
+                    for other_name, plist in group_params.items():
+                        req = other_name == g_name
+                        for p in plist:
+                            p.requires_grad = req
+                    lv_val, caches_cpu = _run_exp3_gradcache_group_step(
+                        model=model,
+                        views_raw=views_raw,
+                        caches_cpu=caches_cpu,
+                        prev_exit=prev_exit,
+                        target_exit=target_exit,
+                        group_params_list=group_params[g_name],
+                        g_opt=g_opt,
+                        scaler=scalers[g_name],
+                        sched=scheds[g_name],
+                        supcon_criterion=supcon_criterion,
+                        soft_targets=soft_targets,
+                        grad_accum_steps=grad_accum_steps,
+                        do_step=do_step,
+                        max_grad_norm=max_grad_norm,
+                        micro_bs=eff_micro_bs,
+                        use_amp=use_amp,
+                        amp_dt=amp_dt,
+                        dev=dev,
+                        need_recompute=(g_idx < last_group_idx),
+                    )
+                    running_per_exit[target_exit] += lv_val
+                    step_loss_sum += float(exit_weights[target_exit]) * lv_val
+                del caches_cpu
+            else:
+                views_dev = [_move_view(vr, dev) for vr in views_raw]
+                caches_dev: List[Optional[Dict[str, Any]]] = [None for _ in views_dev]
+                for g_idx, (g_name, prev_exit, target_exit) in enumerate(group_specs):
+                    g_opt = opts.get(g_name)
+                    if g_opt is None:
+                        continue
+                    for other_name, plist in group_params.items():
+                        req = other_name == g_name
+                        for p in plist:
+                            p.requires_grad = req
                     with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
-                        cache_v1 = _recompute_incremental_group_view(model, v1, cache_v1, prev_exit, target_exit)
-                        cache_v2 = _recompute_incremental_group_view(model, v2, cache_v2, prev_exit, target_exit)
-
-            del cache_v1, cache_v2
+                        proj_views = [
+                            _forward_incremental_group_view(model, v_dev, caches_dev[vi], prev_exit, target_exit).float()
+                            for vi, v_dev in enumerate(views_dev)
+                        ]
+                    lv = supcon_criterion.supcon(torch.stack(proj_views, dim=1), soft_targets)
+                    lv_val = float(lv.detach().item())
+                    running_per_exit[target_exit] += lv_val
+                    step_loss_sum += float(exit_weights[target_exit]) * lv_val
+                    scalers[g_name].scale(lv / float(max(1, grad_accum_steps))).backward()
+                    del proj_views, lv
+                    if do_step:
+                        scalers[g_name].unscale_(g_opt)
+                        if max_grad_norm > 0:
+                            torch.nn.utils.clip_grad_norm_(group_params[g_name], max_grad_norm)
+                        scalers[g_name].step(g_opt)
+                        scalers[g_name].update()
+                        scheds[g_name].step()
+                        g_opt.zero_grad(set_to_none=True)
+                    if g_idx < last_group_idx:
+                        with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
+                            caches_dev = [
+                                _recompute_incremental_group_view(model, v_dev, caches_dev[vi], prev_exit, target_exit)
+                                for vi, v_dev in enumerate(views_dev)
+                            ]
+                del views_dev, caches_dev
             running_total += step_loss_sum
 
             if step_idx == 1 or step_idx % log_interval == 0 or step_idx == total_s1_batches:
@@ -1832,6 +2137,7 @@ def run_exp3_groupwise(
             use_amp=use_amp,
             amp_dtype=amp_dt,
             eval_seed=seed + 10000,
+            micro_batch_size=micro_batch_size,
         )
         epoch_rec = {
             "epoch": epoch,
@@ -1870,6 +2176,19 @@ def run_exp3_groupwise(
             f"best_val={best_s1_val_loss:.4f} time={_format_eta(epoch_rec['epoch_sec'])}",
             flush=True,
         )
+        if max_run_sec is not None and epoch < epochs and (time.perf_counter() - t0) >= max_run_sec:
+            print(
+                f"[Exp3] Reached max_run_hours={max_run_hours:.2f}h at Stage 1 epoch {epoch}/{epochs}. "
+                f"Saved checkpoint cleanly for cross-session --resume.",
+                flush=True,
+            )
+            paused_payload = _build_exp3_payload(paused_early=True, paused_stage=1)
+            log_file.write_text(json.dumps(paused_payload, indent=2), encoding="utf-8")
+            del opts, base_opts, scheds, scalers, model
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            return paused_payload
 
     for p in all_stage1_params:
         p.requires_grad = True
@@ -1888,8 +2207,17 @@ def run_exp3_groupwise(
             for b in probe_batches:
                 labels = b["labels"].to(dev, non_blocking=True)
                 soft_targets = get_smooth_labels(labels, classid_list=num_classes, smoothing_coeff=smoothing_coeff).to(dev)
-                v1 = _move_view(b["view1"], dev)
-                v2 = _move_view(b["view2"], dev)
+                b_views = _extract_batch_views(b)
+                bsz_b = int(labels.size(0))
+                if bsz_b > 16:
+                    stride = max(1, bsz_b // 16)
+                    sel_idx = list(range(0, bsz_b, stride))[:16]
+                    v1 = _select_move_view(b_views[0], sel_idx, dev)
+                    v2 = _select_move_view(b_views[1], sel_idx, dev)
+                    soft_targets = soft_targets[sel_idx]
+                else:
+                    v1 = _move_view(b_views[0], dev)
+                    v2 = _move_view(b_views[1], dev)
                 with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp and dev.type == "cuda"):
                     o1 = model(**v1, compute_projections=True, compute_logits=False)
                     o2 = model(**v2, compute_projections=True, compute_logits=False)
@@ -1910,7 +2238,12 @@ def run_exp3_groupwise(
             span=landscape_span,
             seed=seed,
         )
-    if not s1_ckpt.exists():
+    if (start_epoch <= epochs and landscape is not None) or not s1_ckpt.exists():
+        prev_ck = (
+            torch.load(s1_ckpt, map_location="cpu", weights_only=False)
+            if s1_ckpt.exists()
+            else {}
+        )
         _save_checkpoint_atomic(
             {
                 "epoch": epochs,
@@ -1918,22 +2251,18 @@ def run_exp3_groupwise(
                 "global_step": global_step,
                 "best_s1_val_loss": best_s1_val_loss,
                 "model_state_dict": model.state_dict(),
+                "opt_state_dicts": prev_ck.get("opt_state_dicts", {}),
+                "sched_state_dicts": prev_ck.get("sched_state_dicts", {}),
+                "scaler_state_dicts": prev_ck.get("scaler_state_dicts", {}),
                 "epoch_logs": epoch_logs,
                 "step_logs": prober.history,
                 "landscape": landscape,
                 "elapsed_sec": elapsed_prior + float(time.perf_counter() - t0),
-                "rng_state": _capture_rng_state(),
+                "rng_state": prev_ck.get("rng_state", _capture_rng_state()),
             },
             s1_ckpt,
         )
-    elif landscape is not None:
-        ck_keep = torch.load(s1_ckpt, map_location="cpu", weights_only=False)
-        ck_keep["landscape"] = landscape
-        ck_keep["stage1_done"] = True
-        _save_checkpoint_atomic(ck_keep, s1_ckpt)
 
-    stage2_logs: List[Dict[str, Any]] = []
-    bs2 = batch_size_stage2 if batch_size_stage2 is not None else batch_size
     if want_stage2:
         if not (resume and s2_ckpt.exists()):
             src_s1 = s1_best_ckpt if (stage1_ckpt_for_stage2 == "best" and s1_best_ckpt.exists()) else s1_final_ckpt
@@ -2032,56 +2361,21 @@ def run_exp3_groupwise(
                 f"L{sorted_exits[-1]}={val_l12:.2f}%",
                 flush=True,
             )
+            if max_run_sec is not None and ep2 < epochs_stage2 and (time.perf_counter() - t0) >= max_run_sec:
+                print(
+                    f"[Exp3] Reached max_run_hours={max_run_hours:.2f}h at Stage 2 epoch {ep2}/{epochs_stage2}. "
+                    f"Saved checkpoint cleanly for cross-session --resume.",
+                    flush=True,
+                )
+                paused_payload = _build_exp3_payload(paused_early=True, paused_stage=2)
+                log_file.write_text(json.dumps(paused_payload, indent=2), encoding="utf-8")
+                del model
+                gc.collect()
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                return paused_payload
 
-    wall_time = elapsed_prior + float(time.perf_counter() - t0)
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated(dev) / (1024.0 ** 2))
-        if dev.type == "cuda"
-        else 0.0
-    )
-
-    payload: Dict[str, Any] = {
-        "experiment": "exp3_groupwise",
-        "config": {
-            "exit_layers": sorted_exits,
-            "groups": {k: list(v) for k, v in groups.items()},
-            "weighting_mode": weighting_mode,
-            "exit_weights": {str(k): v for k, v in exit_weights.items()},
-            "gamma": gamma,
-            "batch_size": batch_size,
-            "grad_accum_steps": grad_accum_steps,
-            "sampler": sampler,
-            "pk_p": pk_p,
-            "pk_k": pk_k,
-            "epochs": epochs,
-            "lr": lr,
-            "weight_decay": weight_decay,
-            "exclude_bias_norm": exclude_bias_norm,
-            "warmup_ratio": warmup_ratio,
-            "temperature": temperature,
-            "base_temperature": resolved_base_temp,
-            "smoothing_coeff": smoothing_coeff,
-            "use_lars": use_lars,
-            "lars_eta": lars_eta,
-            "epochs_stage2": epochs_stage2,
-            "batch_size_stage2": bs2,
-            "eval_batch_size": eval_batch_size,
-            "grad_accum_steps_stage2": grad_accum_steps_stage2,
-            "lr_stage2": lr_stage2,
-            "weight_decay_stage2": weight_decay_stage2,
-            "label_smoothing_stage2": label_smoothing_stage2,
-            "use_aug_stage2": use_aug_stage2,
-            "seed": seed,
-            "dry_run": dry_run,
-        },
-        "epoch_logs": epoch_logs,
-        "stage2_logs": stage2_logs,
-        "step_logs": prober.history,
-        "summary": prober.summarize(),
-        "loss_landscape": landscape,
-        "runtime_sec": wall_time,
-        "peak_vram_mb": peak_vram_mb,
-    }
+    payload = _build_exp3_payload(paused_early=False, paused_stage=None)
 
     log_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     _save_checkpoint_atomic(model.state_dict(), final_ckpt)
