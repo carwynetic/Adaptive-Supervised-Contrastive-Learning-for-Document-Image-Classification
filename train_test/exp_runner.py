@@ -466,7 +466,7 @@ def _build_loaders(
         max_samples=max_samples,
         n_views=n_views,
     )
-    pin = torch.cuda.is_available()
+    pin = torch.cuda.is_available() and ddp_world_size <= 1 and batch_size < 64
     worker_init = _SeededWorkerInit(seed + ddp_rank * 100) if num_workers > 0 else None
     val_worker_init = _SeededWorkerInit(seed + 10000) if num_workers > 0 else None
     train_gen = torch.Generator().manual_seed(seed + ddp_rank * 100)
@@ -1922,6 +1922,7 @@ def _run_exp3_no_recompute_gradcache_step(
     last_group_idx = n_groups - 1
     chunks: List[Tuple[int, int]] = [(s, min(bsz, s + micro_bs)) for s in range(0, bsz, micro_bs)]
 
+    cache_dev = dev if (dev.type == "cuda" and torch.cuda.mem_get_info(dev)[0] > 4 * (1024**3)) else torch.device("cpu")
     per_group_projs: List[List[List[torch.Tensor]]] = [[[] for _ in range(n_views)] for _ in range(n_groups)]
     per_group_rng: List[List[List[Tuple[torch.Tensor, Optional[torch.Tensor]]]]] = [
         [[] for _ in range(n_views)] for _ in range(n_groups)
@@ -1937,7 +1938,7 @@ def _run_exp3_no_recompute_gradcache_step(
                 meta_cur: Optional[Dict[str, Any]] = None
                 for g_idx, (_, prev_exit, target_exit) in enumerate(group_specs):
                     if g_idx > 0:
-                        h_caches_cpu[g_idx][v_idx].append(h_cur.to("cpu", non_blocking=False) if h_cur is not None else None)
+                        h_caches_cpu[g_idx][v_idx].append(h_cur.to(cache_dev, non_blocking=False) if h_cur is not None else None)
                     else:
                         h_caches_cpu[g_idx][v_idx].append(None)
                     per_group_rng[g_idx][v_idx].append(_capture_micro_rng(dev))
@@ -1955,7 +1956,7 @@ def _run_exp3_no_recompute_gradcache_step(
                     h_cur = h_next
                     meta_cur = meta_next
                     del p
-                meta_cpu[v_idx].append(_cache_transfer(meta_cur, "cpu") if meta_cur is not None else None)
+                meta_cpu[v_idx].append(_cache_transfer(meta_cur, cache_dev) if meta_cur is not None else None)
                 del mv, h_cur, meta_cur
 
     soft_full, local_s, local_e = _ddp_gather_tensor(soft_targets, ddp_rank, ddp_world_size)
@@ -2008,6 +2009,7 @@ def _run_exp3_no_recompute_gradcache_step(
         per_group_rng[g_idx] = []
         z_grads_by_group[g_idx] = None
     del meta_cpu, h_caches_cpu, per_group_rng, z_grads_by_group
+    gc.collect()
 
     if do_step:
         for g_name, _, _ in group_specs:
@@ -2731,6 +2733,7 @@ def run_exp3_groupwise(
             stop_s1 = bool(sync_obj[0])
             best_s1_val_loss = float(sync_obj[1])
             dist.barrier()
+        gc.collect()
         if stop_s1:
             if is_main:
                 print(
