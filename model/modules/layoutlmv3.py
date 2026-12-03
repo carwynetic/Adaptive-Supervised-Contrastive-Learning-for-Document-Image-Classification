@@ -56,8 +56,27 @@ _DEFAULT_CONFIG_DIR = _PROJECT_ROOT / "configs" / "layoutlmv3-base"
 _DEFAULT_CHECKPOINT_DIR = _PROJECT_ROOT / "checkpoints" / "layoutlmv3-base"
 
 
+def _ensure_local_checkpoint(ckpt_dir: Path, repo_id: str = "microsoft/layoutlmv3-base") -> Path:
+    has_weights = ckpt_dir.exists() and any(
+        (ckpt_dir / fname).exists()
+        for fname in ("pytorch_model.bin", "model.safetensors")
+    )
+    if not has_weights:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(
+            repo_id=repo_id,
+            local_dir=str(ckpt_dir),
+            allow_patterns=["*.json", "*.bin", "*.safetensors", "*.txt"],
+        )
+    return ckpt_dir
+
+
 # ==============================================================================
-# 1. Early-Exit Classification / Gate Head (Adapted from EE/models/LayoutLMv3.py)
+# 1. Early-Exit Classification / Gate Head
+# Source: https://github.com/Jordy-VL/multi-modal-early-exit/blob/main/EE/models/LayoutLMv3.py
+# Paper : Hamed et al. (ICDAR 2024, arXiv:2405.12705)
 # ==============================================================================
 
 class LayoutLMv3Exit(nn.Module):
@@ -759,6 +778,8 @@ class LayoutLMv3EEForSequenceClassification(LayoutLMv3ForSequenceClassification)
         """
         cfg_dir = Path(config_dir) if config_dir is not None else _DEFAULT_CONFIG_DIR
         ckpt_dir = Path(checkpoint_dir) if checkpoint_dir is not None else _DEFAULT_CHECKPOINT_DIR
+        if checkpoint_dir is None:
+            _ensure_local_checkpoint(ckpt_dir)
 
         if not cfg_dir.exists():
             raise FileNotFoundError(f"Config directory not found: {cfg_dir}")
@@ -1004,6 +1025,8 @@ class LayoutLMv3Backbone(nn.Module):
 
         self.config_dir = Path(config_dir) if config_dir is not None else _DEFAULT_CONFIG_DIR
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else _DEFAULT_CHECKPOINT_DIR
+        if checkpoint_dir is None:
+            _ensure_local_checkpoint(self.checkpoint_dir)
 
         if not self.config_dir.exists():
             raise FileNotFoundError(f"Config directory not found: {self.config_dir}")
@@ -1071,6 +1094,308 @@ class LayoutLMv3Backbone(nn.Module):
         exit_layers: Sequence[int],
     ) -> Dict[int, torch.Tensor]:
         return {layer: self.extract_cls_at_layer(hidden_states, layer) for layer in exit_layers}
+
+    def forward_early_exit(
+        self,
+        input_ids: torch.Tensor,
+        bbox: torch.Tensor,
+        pixel_values: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        exit_layers: Sequence[int],
+        exit_fn: Any,
+    ) -> Tuple[torch.Tensor, int]:
+        """
+        True Anytime Early-Exit forward pass: computes embeddings once and stops
+        executing subsequent Transformer layers as soon as `exit_fn(layer, feat)`
+        returns `(logits, True)`.
+        """
+        m = self.model
+        cfg = m.config
+        sorted_exits = sorted(int(l) for l in exit_layers)
+        exit_set = set(sorted_exits)
+        final_layer = sorted_exits[-1]
+
+        input_shape = input_ids.size()
+        batch_size, seq_length = input_shape
+        device = input_ids.device
+
+        if attention_mask is None:
+            attention_mask = torch.ones((batch_size, seq_length), device=device)
+        token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
+        if bbox is None:
+            bbox = torch.zeros((batch_size, seq_length, 4), dtype=torch.long, device=device)
+
+        embedding_output = m.embeddings(
+            input_ids=input_ids,
+            bbox=bbox,
+            position_ids=None,
+            token_type_ids=token_type_ids,
+            inputs_embeds=None,
+        )
+
+        final_bbox = final_position_ids = None
+        patch_height = patch_width = None
+        if pixel_values is not None:
+            patch_height = int(pixel_values.shape[2] / cfg.patch_size)
+            patch_width = int(pixel_values.shape[3] / cfg.patch_size)
+            visual_embeddings = m.forward_image(pixel_values)
+            visual_attention_mask = torch.ones(
+                (batch_size, visual_embeddings.shape[1]), dtype=torch.long, device=device
+            )
+            attention_mask = torch.cat([attention_mask, visual_attention_mask], dim=1)
+
+            if cfg.has_relative_attention_bias or cfg.has_spatial_attention_bias:
+                if cfg.has_spatial_attention_bias:
+                    visual_bbox = m.calculate_visual_bbox(device, dtype=torch.long, batch_size=batch_size)
+                    final_bbox = torch.cat([bbox, visual_bbox], dim=1)
+                visual_position_ids = torch.arange(
+                    0, visual_embeddings.shape[1], dtype=torch.long, device=device
+                ).repeat(batch_size, 1)
+                text_pos_ids = torch.arange(0, input_shape[1], device=device).unsqueeze(0).expand(input_shape)
+                final_position_ids = torch.cat([text_pos_ids, visual_position_ids], dim=1)
+
+            embedding_output = torch.cat([embedding_output, visual_embeddings], dim=1)
+            embedding_output = m.LayerNorm(embedding_output)
+            embedding_output = m.dropout(embedding_output)
+        elif cfg.has_relative_attention_bias or cfg.has_spatial_attention_bias:
+            if cfg.has_spatial_attention_bias:
+                final_bbox = bbox
+            if cfg.has_relative_attention_bias:
+                final_position_ids = m.embeddings.position_ids[:, : input_shape[1]].expand_as(input_ids)
+
+        if 0 in exit_set:
+            logits_0, should_stop = exit_fn(0, embedding_output.mean(dim=1))
+            if should_stop or final_layer == 0:
+                return logits_0, 0
+
+        if create_bidirectional_mask is not None:
+            ext_mask = create_bidirectional_mask(
+                config=cfg,
+                inputs_embeds=embedding_output,
+                attention_mask=attention_mask,
+            )
+        else:
+            ext_mask = m.get_extended_attention_mask(attention_mask, None, device, dtype=embedding_output.dtype)
+
+        enc = m.encoder
+        rel_pos = enc._cal_1d_pos_emb(final_position_ids) if enc.has_relative_attention_bias else None
+        rel_2d_pos = enc._cal_2d_pos_emb(final_bbox) if enc.has_spatial_attention_bias else None
+
+        hidden_states = embedding_output
+        last_logits: Optional[torch.Tensor] = None
+        for layer_idx, layer_module in enumerate(enc.layer, start=1):
+            layer_out = layer_module(
+                hidden_states,
+                ext_mask,
+                rel_pos=rel_pos,
+                rel_2d_pos=rel_2d_pos,
+            )
+            hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+            if layer_idx in exit_set:
+                last_logits, should_stop = exit_fn(layer_idx, hidden_states[:, 0, :])
+                if should_stop or layer_idx == final_layer:
+                    return last_logits, layer_idx
+
+        assert last_logits is not None
+        return last_logits, final_layer
+
+    def _compute_embeddings_and_meta(
+        self,
+        input_ids: torch.Tensor,
+        bbox: Optional[torch.Tensor],
+        pixel_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        m = self.model
+        cfg = m.config
+        input_shape = input_ids.size()
+        batch_size, seq_length = input_shape
+        device = input_ids.device
+
+        if attention_mask is None:
+            attention_mask = torch.ones((batch_size, seq_length), device=device)
+        token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
+        if bbox is None:
+            bbox = torch.zeros((batch_size, seq_length, 4), dtype=torch.long, device=device)
+
+        embedding_output = m.embeddings(
+            input_ids=input_ids,
+            bbox=bbox,
+            position_ids=None,
+            token_type_ids=token_type_ids,
+            inputs_embeds=None,
+        )
+
+        final_bbox = final_position_ids = None
+        if pixel_values is not None:
+            visual_embeddings = m.forward_image(pixel_values)
+            visual_attention_mask = torch.ones(
+                (batch_size, visual_embeddings.shape[1]), dtype=torch.long, device=device
+            )
+            attention_mask = torch.cat([attention_mask, visual_attention_mask], dim=1)
+
+            if cfg.has_relative_attention_bias or cfg.has_spatial_attention_bias:
+                if cfg.has_spatial_attention_bias:
+                    visual_bbox = m.calculate_visual_bbox(device, dtype=torch.long, batch_size=batch_size)
+                    final_bbox = torch.cat([bbox, visual_bbox], dim=1)
+                visual_position_ids = torch.arange(
+                    0, visual_embeddings.shape[1], dtype=torch.long, device=device
+                ).repeat(batch_size, 1)
+                text_pos_ids = torch.arange(0, input_shape[1], device=device).unsqueeze(0).expand(input_shape)
+                final_position_ids = torch.cat([text_pos_ids, visual_position_ids], dim=1)
+
+            embedding_output = torch.cat([embedding_output, visual_embeddings], dim=1)
+            embedding_output = m.LayerNorm(embedding_output)
+            embedding_output = m.dropout(embedding_output)
+        elif cfg.has_relative_attention_bias or cfg.has_spatial_attention_bias:
+            if cfg.has_spatial_attention_bias:
+                final_bbox = bbox
+            if cfg.has_relative_attention_bias:
+                final_position_ids = m.embeddings.position_ids[:, : input_shape[1]].expand_as(input_ids)
+
+        return embedding_output, attention_mask, final_position_ids, final_bbox
+
+    def _build_extended_mask(
+        self,
+        emb_out: torch.Tensor,
+        attn_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        m = self.model
+        cfg = m.config
+        if create_bidirectional_mask is not None:
+            return create_bidirectional_mask(config=cfg, inputs_embeds=emb_out, attention_mask=attn_mask)
+        return m.get_extended_attention_mask(attn_mask, None, emb_out.device, dtype=emb_out.dtype)
+
+    def _compute_rel_pos_biases(
+        self,
+        final_pos_ids: Optional[torch.Tensor],
+        final_bbox: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        enc = self.model.encoder
+        rel_pos = enc._cal_1d_pos_emb(final_pos_ids) if enc.has_relative_attention_bias else None
+        rel_2d_pos = enc._cal_2d_pos_emb(final_bbox) if enc.has_spatial_attention_bias else None
+        return rel_pos, rel_2d_pos
+
+    def _get_embedding_modules(self) -> List[nn.Module]:
+        m = self.model
+        mods: List[nn.Module] = [m.embeddings]
+        for attr in ("patch_embed", "pos_drop", "norm", "LayerNorm", "dropout"):
+            sub = getattr(m, attr, None)
+            if isinstance(sub, nn.Module):
+                mods.append(sub)
+        return mods
+
+    def forward_embeddings_state(
+        self,
+        input_ids: torch.Tensor,
+        bbox: Optional[torch.Tensor],
+        pixel_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        eval_mode: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not eval_mode:
+            emb_out, attn_mask, final_pos_ids, final_bbox = self._compute_embeddings_and_meta(
+                input_ids, bbox, pixel_values, attention_mask
+            )
+            ext_mask = self._build_extended_mask(emb_out, attn_mask)
+            return emb_out, ext_mask, final_pos_ids, final_bbox
+
+        mods = self._get_embedding_modules()
+        prev_modes = [mod.training for mod in mods]
+        try:
+            for mod in mods:
+                mod.eval()
+            with torch.no_grad():
+                emb_out, attn_mask, final_pos_ids, final_bbox = self._compute_embeddings_and_meta(
+                    input_ids, bbox, pixel_values, attention_mask
+                )
+                ext_mask = self._build_extended_mask(emb_out, attn_mask)
+        finally:
+            for mod, mode in zip(mods, prev_modes):
+                mod.train(mode)
+        return (
+            emb_out.detach(),
+            ext_mask.detach() if isinstance(ext_mask, torch.Tensor) else ext_mask,
+            final_pos_ids,
+            final_bbox,
+        )
+
+    def forward_layer_slice(
+        self,
+        hidden_states: torch.Tensor,
+        ext_mask: torch.Tensor,
+        rel_pos: Optional[torch.Tensor],
+        rel_2d_pos: Optional[torch.Tensor],
+        start_layer: int,
+        end_layer: int,
+        eval_mode: bool = False,
+    ) -> torch.Tensor:
+        enc = self.model.encoder
+        if not eval_mode:
+            h = hidden_states
+            for layer_idx in range(start_layer, end_layer):
+                layer_out = enc.layer[layer_idx](h, ext_mask, rel_pos=rel_pos, rel_2d_pos=rel_2d_pos)
+                h = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+            return h
+
+        slice_mods = [enc.layer[i] for i in range(start_layer, end_layer)]
+        prev_modes = [mod.training for mod in slice_mods]
+        try:
+            for mod in slice_mods:
+                mod.eval()
+            with torch.no_grad():
+                h = hidden_states
+                for layer_idx in range(start_layer, end_layer):
+                    layer_out = enc.layer[layer_idx](h, ext_mask, rel_pos=rel_pos, rel_2d_pos=rel_2d_pos)
+                    h = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+        finally:
+            for mod, mode in zip(slice_mods, prev_modes):
+                mod.train(mode)
+        return h.detach()
+
+    def forward_recompute_slice(
+        self,
+        input_ids: torch.Tensor,
+        bbox: Optional[torch.Tensor],
+        pixel_values: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        prev_exit: int,
+        target_exit: int,
+        prefix_eval: bool = True,
+    ) -> torch.Tensor:
+        if target_exit == 0:
+            emb_out, _, _, _ = self.forward_embeddings_state(
+                input_ids, bbox, pixel_values, attention_mask, eval_mode=False
+            )
+            return emb_out.mean(dim=1)
+
+        if prev_exit < 0:
+            emb_out, ext_mask, final_pos_ids, final_bbox = self.forward_embeddings_state(
+                input_ids, bbox, pixel_values, attention_mask, eval_mode=False
+            )
+            rel_pos, rel_2d_pos = self._compute_rel_pos_biases(final_pos_ids, final_bbox)
+            h = self.forward_layer_slice(emb_out, ext_mask, rel_pos, rel_2d_pos, 0, target_exit, eval_mode=False)
+            return h[:, 0, :]
+
+        emb_out, ext_mask, final_pos_ids, final_bbox = self.forward_embeddings_state(
+            input_ids, bbox, pixel_values, attention_mask, eval_mode=prefix_eval
+        )
+        with torch.no_grad():
+            rel_pos_ng, rel_2d_pos_ng = self._compute_rel_pos_biases(final_pos_ids, final_bbox)
+        hidden_states = (
+            self.forward_layer_slice(emb_out, ext_mask, rel_pos_ng, rel_2d_pos_ng, 0, prev_exit, eval_mode=prefix_eval)
+            if prev_exit > 0
+            else emb_out.detach()
+        )
+
+        if prev_exit == 0:
+            rel_pos, rel_2d_pos = self._compute_rel_pos_biases(final_pos_ids, final_bbox)
+        else:
+            rel_pos = rel_pos_ng.detach() if isinstance(rel_pos_ng, torch.Tensor) else rel_pos_ng
+            rel_2d_pos = rel_2d_pos_ng.detach() if isinstance(rel_2d_pos_ng, torch.Tensor) else rel_2d_pos_ng
+
+        h = self.forward_layer_slice(hidden_states, ext_mask, rel_pos, rel_2d_pos, prev_exit, target_exit, eval_mode=False)
+        return h[:, 0, :]
 
 
 if __name__ == "__main__":
