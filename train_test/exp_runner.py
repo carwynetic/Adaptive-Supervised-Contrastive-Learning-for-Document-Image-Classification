@@ -24,7 +24,7 @@ from data_processing.data_processing import (
 )
 from model.DIC import DIC
 from model.DIC_without_groupwise import DICWithoutGroupwise
-from model.modules.ee_modules import ExitConfig, compute_ece
+from model.modules.ee_modules import EarlyExitPolicy, ExitConfig, TemperatureScaler, compute_ece
 from model.modules.layoutlmv3 import LayoutLMv3EEForSequenceClassification
 from utils.config import build_adamw_param_groups
 from utils.gradient_conflict import (
@@ -559,16 +559,48 @@ def _evaluate_dic_model(
     all_labels = torch.cat(labels_buf, dim=0).numpy()
     per_exit_acc: Dict[str, float] = {}
     per_exit_ece: Dict[str, float] = {}
-    for l in exit_layers:
+    sorted_exits = sorted(int(l) for l in exit_layers)
+    cal_logits_list: List[np.ndarray] = []
+    cal_accs: List[float] = []
+    cal_eces: List[float] = []
+    for l in sorted_exits:
         all_logits = torch.cat(logits_buf[l], dim=0).numpy()
         preds = np.argmax(all_logits, axis=-1)
         per_exit_acc[str(l)] = float(np.mean(preds == all_labels) * 100.0)
         per_exit_ece[str(l)] = float(compute_ece(all_labels, all_logits))
 
+        scaler = TemperatureScaler()
+        scaler.fit(all_labels, all_logits)
+        logits_cal = scaler.temperature_scale(all_logits)
+        cal_preds = np.argmax(logits_cal, axis=-1)
+        cal_accs.append(float(np.mean(cal_preds == all_labels)))
+        cal_eces.append(float(compute_ece(all_labels, logits_cal)))
+        cal_logits_list.append(logits_cal)
+
+    mean_acc = float(np.mean(list(per_exit_acc.values()))) if per_exit_acc else 0.0
+    heur_acc = mean_acc
+    heur_avg_layer = float(sorted_exits[-1]) if sorted_exits else 12.0
+    if cal_logits_list and all_labels.size > 0:
+        policy = EarlyExitPolicy(np.stack(cal_logits_list, axis=0), device="cpu")
+        exits_store, heur_logits, _, _ = policy.accuracy_calibration_heuristic(
+            accuracies=cal_accs,
+            eces=cal_eces,
+            epsilon=0.1,
+        )
+        heur_preds = np.argmax(heur_logits.numpy(), axis=-1)
+        heur_acc = float(np.mean(heur_preds == all_labels) * 100.0)
+        heur_avg_layer = float(np.mean([sorted_exits[int(idx)] for idx in exits_store]))
+
     model.train()
     if model.is_encoder_frozen:
         model.backbone.eval()
-    return {"accuracy": per_exit_acc, "ece": per_exit_ece}
+    return {
+        "accuracy": per_exit_acc,
+        "ece": per_exit_ece,
+        "mean_accuracy": mean_acc,
+        "heuristic_accuracy": heur_acc,
+        "heuristic_avg_exit": heur_avg_layer,
+    }
 
 
 def _format_eta(seconds: float) -> str:
@@ -2334,11 +2366,15 @@ def run_exp3_groupwise(
                     "train_ce_loss": tot_ce / max(1, nb2),
                     "val_accuracy": val_metrics["accuracy"],
                     "val_ece": val_metrics["ece"],
+                    "val_mean_accuracy": val_metrics["mean_accuracy"],
+                    "val_heuristic_accuracy": val_metrics["heuristic_accuracy"],
+                    "val_heuristic_avg_exit": val_metrics["heuristic_avg_exit"],
                 }
             )
             val_l12 = float(val_metrics["accuracy"][str(sorted_exits[-1])])
-            if val_l12 >= best_val_acc2:
-                best_val_acc2 = val_l12
+            val_overall = float(val_metrics["heuristic_accuracy"])
+            if val_overall >= best_val_acc2:
+                best_val_acc2 = val_overall
                 _save_checkpoint_atomic(model.state_dict(), out_path / "model_best.pt")
             _save_checkpoint_atomic(
                 {
@@ -2357,6 +2393,9 @@ def run_exp3_groupwise(
             print(
                 f"[Exp3 Groupwise Stage2 Probe] Epoch {ep2}/{epochs_stage2} "
                 f"ce={tot_ce / max(1, nb2):.4f} "
+                f"overall(heur)={val_overall:.2f}% "
+                f"mean={val_metrics['mean_accuracy']:.2f}% "
+                f"avgL={val_metrics['heuristic_avg_exit']:.2f} "
                 f"L{sorted_exits[0]}={val_metrics['accuracy'][str(sorted_exits[0])]:.2f}% "
                 f"L{sorted_exits[-1]}={val_l12:.2f}%",
                 flush=True,
