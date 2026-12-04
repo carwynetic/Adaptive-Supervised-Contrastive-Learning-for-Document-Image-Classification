@@ -437,6 +437,8 @@ def _build_loaders(
     pk_k: int = 2,
     transform: Optional[Any] = None,
     n_views: int = 2,
+    word_dropout_prob: float = 0.0,
+    bbox_jitter: int = 0,
     dist_rank: int = 0,
     dist_world_size: int = 1,
 ) -> Tuple[Any, Any]:
@@ -472,6 +474,8 @@ def _build_loaders(
         is_contrastive=is_contrastive,
         max_samples=max_samples,
         n_views=n_views,
+        word_dropout_prob=word_dropout_prob if is_contrastive else 0.0,
+        bbox_jitter=bbox_jitter if is_contrastive else 0,
     )
     val_ds = RVLCDIPCachedDataset(
         data_dir=data_dir,
@@ -512,7 +516,13 @@ def _build_loaders(
         )
     if is_contrastive and sampler_type == "pk" and len(val_ds) > 0:
         val_labels = [int(r["label"]) for r in val_ds.records]
-        val_pk: Any = PKBatchSampler(val_labels, p=pk_p, k=pk_k, seed=seed + 10000)
+        if pk_p * pk_k > 128:
+            val_pk_p = min(pk_p, max(2, min(num_classes, 64)))
+            val_pk_k = max(2, min(pk_k, 128 // max(1, val_pk_p)))
+        else:
+            val_pk_p = pk_p
+            val_pk_k = pk_k
+        val_pk: Any = PKBatchSampler(val_labels, p=val_pk_p, k=val_pk_k, seed=seed + 10000)
         if dist_world_size > 1:
             val_pk = _DistributedShardBatchSampler(val_pk, dist_rank, dist_world_size)
         val_loader = DataLoader(
@@ -1925,6 +1935,9 @@ def _run_exp3_groupwise_impl(
     n_views: int,
     micro_batch_size: int,
     max_run_hours: Optional[float],
+    word_dropout_prob: float,
+    bbox_jitter: int,
+    early_stopping_patience: int,
     is_dist: bool,
     dist_rank: int,
     dist_world_size: int,
@@ -2014,6 +2027,8 @@ def _run_exp3_groupwise_impl(
         pk_k=pk_k,
         transform=aug_tf,
         n_views=n_views,
+        word_dropout_prob=word_dropout_prob,
+        bbox_jitter=bbox_jitter,
         dist_rank=dist_rank,
         dist_world_size=dist_world_size,
     )
@@ -2058,6 +2073,8 @@ def _run_exp3_groupwise_impl(
     global_step = 0
     start_epoch = 1
     best_s1_val_loss = float("inf")
+    epochs_no_improve = 0
+    stage1_early_stopped = False
     landscape: Optional[Dict[str, Any]] = None
     elapsed_prior = 0.0
     max_run_sec = float(max_run_hours) * 3600.0 if (max_run_hours is not None and float(max_run_hours) > 0) else None
@@ -2075,6 +2092,7 @@ def _run_exp3_groupwise_impl(
             "completed": not paused_early,
             "paused_early": paused_early,
             "paused_stage": paused_stage,
+            "stage1_early_stopped": stage1_early_stopped,
             "config": {
                 "exit_layers": sorted_exits,
                 "groups": {k: list(v) for k, v in groups.items()},
@@ -2086,6 +2104,9 @@ def _run_exp3_groupwise_impl(
                 "n_views": n_views,
                 "micro_batch_size": micro_batch_size,
                 "max_run_hours": max_run_hours,
+                "word_dropout_prob": word_dropout_prob,
+                "bbox_jitter": bbox_jitter,
+                "early_stopping_patience": early_stopping_patience,
                 "sampler": sampler,
                 "pk_p": pk_p,
                 "pk_k": pk_k,
@@ -2131,7 +2152,10 @@ def _run_exp3_groupwise_impl(
                 scheds[g_name].load_state_dict(saved_scheds[g_name])
             if g_name in saved_scalers and saved_scalers[g_name] and scalers[g_name].is_enabled():
                 scalers[g_name].load_state_dict(saved_scalers[g_name])
-        start_epoch = int(ck1.get("epoch", 0)) + 1
+        stage1_done_saved = bool(ck1.get("stage1_done", False))
+        stage1_early_stopped = bool(ck1.get("stage1_early_stopped", False))
+        epochs_no_improve = int(ck1.get("epochs_no_improve", 0))
+        start_epoch = (epochs + 1) if stage1_done_saved else (int(ck1.get("epoch", 0)) + 1)
         global_step = int(ck1.get("global_step", 0))
         best_s1_val_loss = float(ck1.get("best_s1_val_loss", ck1.get("best_s1_loss", float("inf"))))
         epoch_logs = list(ck1.get("epoch_logs", []))
@@ -2328,15 +2352,31 @@ def _run_exp3_groupwise_impl(
             "epoch_sec": float(time.perf_counter() - ep_t0),
         }
         epoch_logs.append(epoch_rec)
-        if val_s1["total_loss"] <= best_s1_val_loss:
+        if val_s1["total_loss"] < best_s1_val_loss:
             best_s1_val_loss = val_s1["total_loss"]
+            epochs_no_improve = 0
             if is_main:
                 _save_checkpoint_atomic(model.state_dict(), s1_best_ckpt)
+        else:
+            epochs_no_improve += 1
+        early_stop_now = False
+        if early_stopping_patience > 0 and epoch < epochs:
+            local_es = 1 if (is_main and epochs_no_improve >= early_stopping_patience) else 0
+            if is_dist:
+                t_es = torch.tensor([local_es], dtype=torch.int32, device=dev)
+                dist.broadcast(t_es, src=0)
+                early_stop_now = bool(int(t_es.item()) == 1)
+            else:
+                early_stop_now = bool(local_es == 1)
+        if early_stop_now:
+            stage1_early_stopped = True
         if is_main:
             _save_checkpoint_atomic(
                 {
                     "epoch": epoch,
-                    "stage1_done": epoch >= epochs,
+                    "stage1_done": bool(epoch >= epochs or early_stop_now),
+                    "stage1_early_stopped": stage1_early_stopped,
+                    "epochs_no_improve": epochs_no_improve,
                     "global_step": global_step,
                     "best_s1_val_loss": best_s1_val_loss,
                     "model_state_dict": model.state_dict(),
@@ -2354,11 +2394,21 @@ def _run_exp3_groupwise_impl(
             print(
                 f"[Exp3 6-Group Recompute Stage1] Epoch {epoch}/{epochs} "
                 f"train={epoch_loss:.4f} val={val_s1['total_loss']:.4f} "
-                f"best_val={best_s1_val_loss:.4f} time={_format_eta(epoch_rec['epoch_sec'])}",
+                f"best_val={best_s1_val_loss:.4f} no_imp={epochs_no_improve} "
+                f"time={_format_eta(epoch_rec['epoch_sec'])}",
                 flush=True,
             )
+            if early_stop_now:
+                print(
+                    f"[Exp3 Stage1] Early stopping triggered at epoch {epoch}/{epochs} "
+                    f"(no val improvement for {epochs_no_improve} epochs; best_val={best_s1_val_loss:.4f}). "
+                    f"Proceeding to Stage 2.",
+                    flush=True,
+                )
         if is_dist:
             dist.barrier()
+        if early_stop_now:
+            break
         stop_now = False
         if max_run_sec is not None and epoch < epochs:
             local_stop = 1 if (is_main and (time.perf_counter() - t0) >= max_run_sec) else 0
@@ -2656,6 +2706,9 @@ def run_exp3_groupwise(
     n_views: int = 2,
     micro_batch_size: int = 0,
     max_run_hours: Optional[float] = None,
+    word_dropout_prob: float = 0.0,
+    bbox_jitter: int = 0,
+    early_stopping_patience: int = 0,
 ) -> Dict[str, Any]:
     out_path = Path(output_dir)
     log_file = out_path / "gradient_conflict_log.json"
@@ -2663,7 +2716,7 @@ def run_exp3_groupwise(
     want_stage2 = bool(run_stage2_probe and epochs_stage2 > 0)
     if resume and log_file.exists() and final_ckpt.exists():
         saved_log = json.loads(log_file.read_text(encoding="utf-8"))
-        done_s1 = len(saved_log.get("epoch_logs", [])) >= epochs
+        done_s1 = bool(saved_log.get("stage1_early_stopped", False) or len(saved_log.get("epoch_logs", [])) >= epochs)
         done_s2 = (not want_stage2) or (len(saved_log.get("stage2_logs", [])) >= epochs_stage2)
         if done_s1 and done_s2:
             if int(os.environ.get("RANK", "0")) == 0:
@@ -2726,6 +2779,9 @@ def run_exp3_groupwise(
             n_views=n_views,
             micro_batch_size=micro_batch_size,
             max_run_hours=max_run_hours,
+            word_dropout_prob=word_dropout_prob,
+            bbox_jitter=bbox_jitter,
+            early_stopping_patience=early_stopping_patience,
             is_dist=is_dist,
             dist_rank=dist_rank,
             dist_world_size=dist_world_size,

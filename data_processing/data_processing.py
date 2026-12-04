@@ -365,6 +365,8 @@ class RVLCDIPCachedDataset(Dataset):
         is_contrastive: bool = False,
         max_samples: Optional[int] = None,
         n_views: int = 2,
+        word_dropout_prob: float = 0.0,
+        bbox_jitter: int = 0,
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir)
@@ -372,6 +374,8 @@ class RVLCDIPCachedDataset(Dataset):
         self.transform = transform
         self.is_contrastive = is_contrastive
         self.n_views = max(2, int(n_views))
+        self.word_dropout_prob = max(0.0, min(0.95, float(word_dropout_prob)))
+        self.bbox_jitter = max(0, int(bbox_jitter))
 
         cache_path = self.data_dir / "ocr_cache" / f"{split}.jsonl"
         if not cache_path.exists():
@@ -436,6 +440,37 @@ class RVLCDIPCachedDataset(Dataset):
             return p
         return self.data_dir / p
 
+    def _perturb_words_and_boxes(
+        self,
+        words: List[str],
+        boxes: List[List[int]],
+    ) -> Tuple[List[str], List[List[int]]]:
+        if not words or (self.word_dropout_prob <= 0.0 and self.bbox_jitter <= 0):
+            return words, boxes
+        n = len(words)
+        if self.word_dropout_prob > 0.0:
+            probs = torch.rand(n)
+            keep_indices = [i for i in range(n) if probs[i].item() >= self.word_dropout_prob]
+            if not keep_indices:
+                keep_indices = [int(torch.randint(0, n, (1,)).item())]
+        else:
+            keep_indices = list(range(n))
+
+        out_words = [words[i] for i in keep_indices]
+        if self.bbox_jitter > 0:
+            deltas = torch.randint(-self.bbox_jitter, self.bbox_jitter + 1, (len(keep_indices), 4)).tolist()
+            out_boxes: List[List[int]] = []
+            for idx, (dx0, dy0, dx1, dy1) in zip(keep_indices, deltas):
+                bx0, by0, bx1, by1 = boxes[idx]
+                nx0 = max(0, min(1000, int(bx0) + int(dx0)))
+                ny0 = max(0, min(1000, int(by0) + int(dy0)))
+                nx1 = max(nx0, min(1000, int(bx1) + int(dx1)))
+                ny1 = max(ny0, min(1000, int(by1) + int(dy1)))
+                out_boxes.append([nx0, ny0, nx1, ny1])
+        else:
+            out_boxes = [boxes[i] for i in keep_indices]
+        return out_words, out_boxes
+
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         rec = self.records[idx]
         img_path = self._resolve_image_path(rec["image_path"])
@@ -450,13 +485,18 @@ class RVLCDIPCachedDataset(Dataset):
                 ).convert("RGB")
                 for _ in range(self.n_views)
             )
-            return {
+            sample: Dict[str, Any] = {
                 "views": views,
                 "words": words,
                 "boxes": boxes,
                 "label": label,
                 "image_path": str(img_path),
             }
+            if self.word_dropout_prob > 0.0 or self.bbox_jitter > 0:
+                view_wb = [self._perturb_words_and_boxes(words, boxes) for _ in range(self.n_views)]
+                sample["view_words"] = tuple(w for w, _ in view_wb)
+                sample["view_boxes"] = tuple(b for _, b in view_wb)
+            return sample
 
         img_t = self.transform(tensor_img) if self.transform is not None else tensor_img
         return {
@@ -528,10 +568,19 @@ class MultimodalCollator:
 
         if "views" in batch[0]:
             n_views = len(batch[0]["views"])
-            encoded_views = [
-                self._encode_view([item["views"][v_idx] for item in batch], words_list, boxes_list)
-                for v_idx in range(n_views)
-            ]
+            encoded_views = []
+            for v_idx in range(n_views):
+                v_words = [
+                    item["view_words"][v_idx] if "view_words" in item else item["words"]
+                    for item in batch
+                ]
+                v_boxes = [
+                    item["view_boxes"][v_idx] if "view_boxes" in item else item["boxes"]
+                    for item in batch
+                ]
+                encoded_views.append(
+                    self._encode_view([item["views"][v_idx] for item in batch], v_words, v_boxes)
+                )
             out_views: Dict[str, Any] = {
                 "views": encoded_views,
                 "labels": labels,

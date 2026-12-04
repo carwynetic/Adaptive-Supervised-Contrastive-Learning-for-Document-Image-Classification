@@ -513,6 +513,9 @@ def _run_exp3_from_args(args: argparse.Namespace) -> None:
         n_views=_arg(args, "s1_n_views", None, s1_def.n_views),
         micro_batch_size=_arg(args, "s1_micro_batch_size", None, s1_def.micro_batch_size),
         max_run_hours=_arg(args, "max_run_hours", None, s1_def.max_run_hours),
+        word_dropout_prob=_arg(args, "s1_word_dropout", None, s1_def.word_dropout_prob),
+        bbox_jitter=_arg(args, "s1_bbox_jitter", None, s1_def.bbox_jitter),
+        early_stopping_patience=_arg(args, "s1_early_stopping_patience", None, s1_def.early_stopping_patience),
     )
 
 
@@ -697,6 +700,9 @@ def build_parser() -> argparse.ArgumentParser:
     s1_grp.add_argument("--s1_p_blur", type=float, default=s1_def.p_blur)
     s1_grp.add_argument("--s1_noise_std", type=float, default=s1_def.noise_std)
     s1_grp.add_argument("--s1_p_erase", type=float, default=s1_def.p_erase)
+    s1_grp.add_argument("--s1_word_dropout", type=float, default=s1_def.word_dropout_prob)
+    s1_grp.add_argument("--s1_bbox_jitter", type=int, default=s1_def.bbox_jitter)
+    s1_grp.add_argument("--s1_early_stopping_patience", type=int, default=s1_def.early_stopping_patience)
     s1_grp.add_argument("--s1_exit_weighting", type=str, default=s1_def.exit_weighting, choices=["uniform", "subgraph_paper", "subgraph_repo"])
     s1_grp.add_argument("--s1_gamma", type=float, default=s1_def.gamma)
 
