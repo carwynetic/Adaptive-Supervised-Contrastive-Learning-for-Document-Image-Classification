@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime
 import gc
+import inspect
 import itertools
 import json
 import math
@@ -124,7 +126,13 @@ def _ddp_context(device_str: str) -> Tuple[bool, int, int, int, torch.device]:
         else:
             dev = torch.device("cpu")
         if not dist.is_initialized():
-            dist.init_process_group(backend="nccl" if use_cuda else "gloo")
+            kwargs: Dict[str, Any] = {
+                "backend": "nccl" if use_cuda else "gloo",
+                "timeout": datetime.timedelta(hours=4),
+            }
+            if use_cuda and "device_id" in inspect.signature(dist.init_process_group).parameters:
+                kwargs["device_id"] = dev
+            dist.init_process_group(**kwargs)
         return True, rank, local_rank, world_size, dev
     return False, 0, 0, 1, _resolve_device(device_str)
 
@@ -2277,6 +2285,12 @@ def run_exp3_groupwise(
         group_specs.append((f"group{idx + 1}", prev_boundary, exit_l))
         prev_boundary = exit_l
     groups = {g_name: (target_exit,) for g_name, _, target_exit in group_specs}
+    if is_ddp:
+        if is_main:
+            from model.modules.layoutlmv3 import _DEFAULT_CHECKPOINT_DIR, _ensure_local_checkpoint
+
+            _ensure_local_checkpoint(_DEFAULT_CHECKPOINT_DIR)
+        dist.barrier()
     model = DIC(
         num_classes=num_classes,
         exit_layers=sorted_exits,
@@ -2287,6 +2301,8 @@ def run_exp3_groupwise(
         for t in model.state_dict().values():
             if isinstance(t, torch.Tensor):
                 dist.broadcast(t, src=0)
+        if ddp_rank > 0:
+            set_seed(seed + ddp_rank * 1000)
 
     if use_checkpointing:
         enable_layoutlmv3_checkpointing(model)
