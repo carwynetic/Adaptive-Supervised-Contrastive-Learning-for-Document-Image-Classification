@@ -44,6 +44,9 @@ class Stage1SupConConfig:
     epochs: int = 60
     batch_size: int = 16
     grad_accum_steps: int = 1
+    n_views: int = 2
+    micro_batch_size: int = 0
+    max_run_hours: Optional[float] = None
     sampler: str = "pk"
     pk_p: int = 8
     pk_k: int = 2

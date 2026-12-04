@@ -447,6 +447,9 @@ def _run_exp2_from_args(args: argparse.Namespace) -> None:
         run_stage2_probe=args.run_stage2_probe,
         resume=_arg(args, "resume", None, True),
         stage1_ckpt_for_stage2=_arg(args, "s1_ckpt_for_s2", None, "best"),
+        n_views=_arg(args, "s1_n_views", None, s1_def.n_views),
+        micro_batch_size=_arg(args, "s1_micro_batch_size", None, s1_def.micro_batch_size),
+        max_run_hours=_arg(args, "max_run_hours", None, s1_def.max_run_hours),
     )
 
 
@@ -507,6 +510,9 @@ def _run_exp3_from_args(args: argparse.Namespace) -> None:
         run_stage2_probe=args.run_stage2_probe,
         resume=_arg(args, "resume", None, True),
         stage1_ckpt_for_stage2=_arg(args, "s1_ckpt_for_s2", None, "best"),
+        n_views=_arg(args, "s1_n_views", None, s1_def.n_views),
+        micro_batch_size=_arg(args, "s1_micro_batch_size", None, s1_def.micro_batch_size),
+        max_run_hours=_arg(args, "max_run_hours", None, s1_def.max_run_hours),
     )
 
 
@@ -670,6 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     s1_grp.add_argument("--s1_epochs", type=int, default=s1_def.epochs)
     s1_grp.add_argument("--s1_batch_size", type=int, default=s1_def.batch_size)
     s1_grp.add_argument("--s1_grad_accum_steps", type=int, default=s1_def.grad_accum_steps)
+    s1_grp.add_argument("--s1_n_views", type=int, default=s1_def.n_views)
+    s1_grp.add_argument("--s1_micro_batch_size", type=int, default=s1_def.micro_batch_size)
     s1_grp.add_argument("--s1_sampler", type=str, default=s1_def.sampler, choices=["pk", "random"])
     s1_grp.add_argument("--s1_pk_p", type=int, default=s1_def.pk_p)
     s1_grp.add_argument("--s1_pk_k", type=int, default=s1_def.pk_k)
@@ -716,6 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry_run", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--run_stage2_probe", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max_run_hours", type=float, default=s1_def.max_run_hours)
 
     parser.add_argument("--train_type", type=str, default="without_groupwise", choices=["without_groupwise", "groupwise"])
     parser.add_argument("--save_dir", type=str, default="checkpoints/run_01")

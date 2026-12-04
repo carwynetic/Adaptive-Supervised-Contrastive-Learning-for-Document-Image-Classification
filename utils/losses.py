@@ -139,15 +139,14 @@ class SupConLoss(nn.Module):
         return loss
 
 
-# Helper: Gom 2 views từ tuple (view1_dict, view2_dict) thành [B, 2, D]
+# Helper: Gom N >= 2 views từ sequence/tuple các dict {layer: [B, D]} thành {layer: [B, N, D]}
 def _format_projections(
-    projections_input: Union[Dict[int, torch.Tensor], Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]],
+    projections_input: Union[Dict[int, torch.Tensor], Sequence[Dict[int, torch.Tensor]]],
     exit_layers: Sequence[int],
 ) -> Dict[int, torch.Tensor]:
-    if isinstance(projections_input, tuple) and len(projections_input) == 2:
-        dict_v1, dict_v2 = projections_input
+    if isinstance(projections_input, (tuple, list)) and len(projections_input) >= 2:
         return {
-            layer: torch.stack([dict_v1[layer], dict_v2[layer]], dim=1)
+            layer: torch.stack([view_dict[layer] for view_dict in projections_input], dim=1)
             for layer in exit_layers
         }
     return projections_input
@@ -191,7 +190,7 @@ class MultiExitSupConLoss(nn.Module):
 
     def forward(
         self,
-        projections_input: Union[Dict[int, torch.Tensor], Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]],
+        projections_input: Union[Dict[int, torch.Tensor], Sequence[Dict[int, torch.Tensor]]],
         labels: torch.Tensor,
     ) -> Dict[int, torch.Tensor]:
         """

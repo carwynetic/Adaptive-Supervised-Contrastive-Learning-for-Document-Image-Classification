@@ -167,12 +167,18 @@ class PKBatchSampler(Sampler[List[int]]):
             yield batch
 
 
-class TwoCropTransform:
-    def __init__(self, transform):
+class MultiCropTransform:
+    def __init__(self, transform, n_views: int = 2):
         self.transform = transform
+        self.n_views = max(1, int(n_views))
 
     def __call__(self, x: torch.Tensor):
-        return self.transform(x), self.transform(x)
+        return tuple(self.transform(x) for _ in range(self.n_views))
+
+
+class TwoCropTransform(MultiCropTransform):
+    def __init__(self, transform):
+        super().__init__(transform, n_views=2)
 
 
 def get_transforms(
@@ -222,12 +228,14 @@ class RVLCDIPDataset(Dataset):
         transform = None,
         is_contrastive = False,
         max_samples = None,
+        n_views: int = 2,
     ):
         super().__init__()
         self.data_dir = Path(data_dir)
         self.split = split
         self.transform = transform
         self.is_contrastive = is_contrastive
+        self.n_views = max(2, int(n_views))
         self.images_dir = self.data_dir / "images"
 
         label_file = self.data_dir / "labels" / f"{split}.txt"
@@ -251,9 +259,11 @@ class RVLCDIPDataset(Dataset):
         tensor_img = read_image(full_img_path)
 
         if self.is_contrastive:
-            v1 = self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
-            v2 = self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
-            return {"views": (v1, v2), "label": label, "image_path": str(full_img_path)}
+            views = tuple(
+                self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
+                for _ in range(self.n_views)
+            )
+            return {"views": views, "label": label, "image_path": str(full_img_path)}
         else:
             img = self.transform(tensor_img) if self.transform is not None else tensor_img
             return {"image": img, "label": label, "image_path": str(full_img_path)}
@@ -282,12 +292,20 @@ class LayoutLMv3DataCollator:
         image_paths = [item["image_path"] for item in batch if "image_path" in item]
 
         if "views" in batch[0]:
-            return {
-                "view1": self._process_images([item["views"][0] for item in batch]),
-                "view2": self._process_images([item["views"][1] for item in batch]),
+            n_views = len(batch[0]["views"])
+            encoded_views = [
+                self._process_images([item["views"][v_idx] for item in batch])
+                for v_idx in range(n_views)
+            ]
+            res_views: Dict[str, Any] = {
+                "views": encoded_views,
                 "labels": labels,
                 "image_paths": image_paths,
             }
+            if n_views >= 2:
+                res_views["view1"] = encoded_views[0]
+                res_views["view2"] = encoded_views[1]
+            return res_views
 
         res = self._process_images([item["image"] for item in batch])
         res["labels"] = labels
@@ -346,12 +364,14 @@ class RVLCDIPCachedDataset(Dataset):
         transform: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         is_contrastive: bool = False,
         max_samples: Optional[int] = None,
+        n_views: int = 2,
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir)
         self.split = split
         self.transform = transform
         self.is_contrastive = is_contrastive
+        self.n_views = max(2, int(n_views))
 
         cache_path = self.data_dir / "ocr_cache" / f"{split}.jsonl"
         if not cache_path.exists():
@@ -424,10 +444,14 @@ class RVLCDIPCachedDataset(Dataset):
         label = int(rec["label"])
 
         if self.is_contrastive:
-            v1_t = self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
-            v2_t = self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
+            views = tuple(
+                TF.to_pil_image(
+                    self.transform(tensor_img) if self.transform is not None else tensor_img.clone()
+                ).convert("RGB")
+                for _ in range(self.n_views)
+            )
             return {
-                "views": (TF.to_pil_image(v1_t).convert("RGB"), TF.to_pil_image(v2_t).convert("RGB")),
+                "views": views,
                 "words": words,
                 "boxes": boxes,
                 "label": label,
@@ -503,14 +527,20 @@ class MultimodalCollator:
         image_paths = [item.get("image_path", "") for item in batch]
 
         if "views" in batch[0]:
-            v1_imgs = [item["views"][0] for item in batch]
-            v2_imgs = [item["views"][1] for item in batch]
-            return {
-                "view1": self._encode_view(v1_imgs, words_list, boxes_list),
-                "view2": self._encode_view(v2_imgs, words_list, boxes_list),
+            n_views = len(batch[0]["views"])
+            encoded_views = [
+                self._encode_view([item["views"][v_idx] for item in batch], words_list, boxes_list)
+                for v_idx in range(n_views)
+            ]
+            out_views: Dict[str, Any] = {
+                "views": encoded_views,
                 "labels": labels,
                 "image_paths": image_paths,
             }
+            if n_views >= 2:
+                out_views["view1"] = encoded_views[0]
+                out_views["view2"] = encoded_views[1]
+            return out_views
 
         imgs = [item["image"] for item in batch]
         out = self._encode_view(imgs, words_list, boxes_list)
