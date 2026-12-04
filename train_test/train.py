@@ -215,9 +215,6 @@ def main():
         save_dir=args.save_dir,
     )
 
-    print("\n" + "=" * 70)
-    print("HOÀN TẤT TOÀN BỘ QUÁ TRÌNH HUẤN LUYỆN 2 GIAI ĐOẠN THÀNH CÔNG!")
-    print("=" * 70)
 
 
 if __name__ == "__main__":
