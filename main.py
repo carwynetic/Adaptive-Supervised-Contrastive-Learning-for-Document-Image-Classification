@@ -237,6 +237,7 @@ def _run_eval_for_checkpoint(
         EarlyExitEvaluator,
         build_cached_eval_loader,
         load_model_for_evaluation,
+        parse_exit_thresholds,
     )
 
     out_dir_path = Path(eval_out_dir)
@@ -250,6 +251,9 @@ def _run_eval_for_checkpoint(
     calibrate = _arg(args, "calibrate", None, s2_def.calibrate_temperature)
     epsilon = _arg(args, "epsilon", None, 0.1)
     benchmark_latency = _arg(args, "benchmark_latency", None, False)
+    tune_per_exit = bool(_arg(args, "tune_per_exit_thresholds", None, False))
+    min_params_saved = float(_arg(args, "min_params_saved", None, 0.0))
+    exit_thr_map = parse_exit_thresholds(_arg(args, "exit_thresholds", None, None))
 
     model, resolved_type = load_model_for_evaluation(
         model_type=model_type,
@@ -275,7 +279,7 @@ def _run_eval_for_checkpoint(
                 "labels": torch.tensor([0, 5, 10, 15]),
             }
         ]
-        val_loader = dummy_loader if calibrate else None
+        val_loader = dummy_loader if (calibrate or tune_per_exit) else None
         test_loader = dummy_loader
     else:
         val_loader = (
@@ -286,7 +290,7 @@ def _run_eval_for_checkpoint(
                 num_workers=args.num_workers,
                 max_samples=args.max_samples,
             )
-            if calibrate
+            if (calibrate or tune_per_exit)
             else None
         )
         test_loader = build_cached_eval_loader(
@@ -306,6 +310,9 @@ def _run_eval_for_checkpoint(
         calibrate=calibrate,
         output_dir=eval_out_dir,
         benchmark_latency=benchmark_latency,
+        exit_thresholds=exit_thr_map,
+        tune_per_exit=tune_per_exit,
+        min_params_saved=min_params_saved,
     )
 
     print(f"[Model={resolved_type}] Evaluated {report['num_test_samples']} samples.")
@@ -333,8 +340,26 @@ def _run_eval_for_checkpoint(
         h = report["calibrated"]["heuristic"]
         print(
             f"[Cal Heuristic eps={h['epsilon']:.2f}] Acc={h['adaptive_accuracy']:.2f}% "
-            f"| ECE={h['ece']:.4f} | ParamsSaved={h['params_reduction']:.2f}% "
+            f"| F1={h['f1_macro']:.4f} | NLL={h['nll']:.4f} | ECE={h['ece']:.4f} "
+            f"| AvgL={h['avg_exit_layer']:.2f} | ParamsSaved={h['params_reduction']:.2f}% "
             f"| RelLatSaved={h['relative_latency_reduction']:.2f}%"
+        )
+    sec_key = "calibrated" if "calibrated" in report else "uncalibrated"
+    if "tuned_per_exit" in report[sec_key]:
+        tp = report[sec_key]["tuned_per_exit"]
+        print(
+            f"[Per-Exit Tuned ({sec_key})] thresholds={tp['exit_thresholds']} | "
+            f"Acc={tp['adaptive_accuracy']:.2f}% | F1={tp['f1_macro']:.4f} | NLL={tp['nll']:.4f} "
+            f"| ECE={tp['ece']:.4f} | AvgL={tp['avg_exit_layer']:.2f} "
+            f"| ParamsSaved={tp['params_reduction']:.2f}% | RelLatSaved={tp['relative_latency_reduction']:.2f}%"
+        )
+    if "custom_per_exit" in report[sec_key]:
+        cp = report[sec_key]["custom_per_exit"]
+        print(
+            f"[Per-Exit Custom ({sec_key})] thresholds={cp['exit_thresholds']} | "
+            f"Acc={cp['adaptive_accuracy']:.2f}% | F1={cp['f1_macro']:.4f} | NLL={cp['nll']:.4f} "
+            f"| ECE={cp['ece']:.4f} | AvgL={cp['avg_exit_layer']:.2f} "
+            f"| ParamsSaved={cp['params_reduction']:.2f}% | RelLatSaved={cp['relative_latency_reduction']:.2f}%"
         )
     if "latency_benchmark" in report:
         lb = report["latency_benchmark"]
@@ -740,6 +765,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--criterion", type=str, default="max_confidence", choices=["max_confidence", "entropy", "top12_margin"])
     parser.add_argument("--threshold", type=float, default=0.8)
     parser.add_argument("--epsilon", type=float, default=0.1)
+    parser.add_argument("--exit_thresholds", type=str, default=None)
+    parser.add_argument("--tune_per_exit_thresholds", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--min_params_saved", type=float, default=0.0)
     parser.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=s2_def.calibrate_temperature)
     parser.add_argument("--benchmark_latency", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--sweep", action=argparse.BooleanOptionalAction, default=True)

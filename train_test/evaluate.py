@@ -90,6 +90,29 @@ def build_cached_eval_loader(
     )
 
 
+def parse_exit_thresholds(spec: Optional[str]) -> Optional[Dict[int, float]]:
+    """Parse per-exit threshold specification from JSON or 'layer:tau,...' string."""
+    if spec is None or not str(spec).strip():
+        return None
+    raw = str(spec).strip()
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"--exit_thresholds JSON must be an object, got {type(parsed).__name__}")
+        return {int(k): float(v) for k, v in parsed.items()}
+    out: Dict[int, float] = {}
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("=" if "=" in part else None)
+        if sep is None:
+            raise ValueError(f"Invalid --exit_thresholds entry '{part}'; expected 'layer:value' or JSON object.")
+        k_str, v_str = part.split(sep, 1)
+        out[int(k_str.strip())] = float(v_str.strip())
+    return out or None
+
+
 def _extract_state_dict(ckpt: Any) -> Dict[str, torch.Tensor]:
     if isinstance(ckpt, dict):
         if "model_state_dict" in ckpt:
@@ -416,6 +439,133 @@ class EarlyExitEvaluator:
             sweep_results.append(res)
         return sweep_results
 
+    def tune_per_exit_thresholds_from_val(
+        self,
+        val_logits: Dict[int, torch.Tensor],
+        val_labels: torch.Tensor,
+        criterion: str = "max_confidence",
+        min_params_saved: float = 0.0,
+        candidate_grid: Optional[Sequence[float]] = None,
+        n_rounds: int = 4,
+    ) -> Tuple[Dict[int, float], Dict[str, Any]]:
+        """
+        Optimize per-exit thresholds strictly on validation logits via multi-start coordinate search
+        to maximize adaptive accuracy (breaking ties by params reduction) subject to `min_params_saved`.
+        """
+        exits = list(self.exit_layers)
+        final_exit = exits[-1]
+        is_entropy = criterion == "entropy"
+        if len(exits) <= 1:
+            single_thr = {final_exit: 1e6 if is_entropy else 0.0}
+            return single_thr, self.evaluate_adaptive_inference(
+                val_logits, val_labels, criterion=criterion, exit_thresholds=single_thr
+            )
+
+        early_exits = exits[:-1]
+        n_early = len(early_exits)
+        labels_cpu = val_labels.reshape(-1).cpu().long()
+        n_samples = int(labels_cpu.numel())
+        idx_ar = torch.arange(n_samples, dtype=torch.long)
+
+        def _score_fn(x: torch.Tensor) -> torch.Tensor:
+            if criterion == "max_confidence":
+                return max_confidence(x)
+            if criterion == "entropy":
+                return entropy(x)
+            if criterion == "top12_margin":
+                return top12_margin(x)
+            raise ValueError(f"Unsupported criterion: {criterion}")
+
+        score_mat = torch.stack([_score_fn(val_logits[l]).detach().float().cpu() for l in early_exits], dim=0)
+        correct_mat = torch.stack(
+            [(torch.argmax(val_logits[l].detach().cpu(), dim=-1) == labels_cpu) for l in exits],
+            dim=0,
+        )
+        ratio_tensor = torch.tensor([float(self.param_ratios.get(l, 1.0)) for l in exits], dtype=torch.float32)
+        true_tail = torch.ones((1, n_samples), dtype=torch.bool)
+
+        if candidate_grid is not None:
+            grid = [float(v) for v in candidate_grid]
+        elif is_entropy:
+            grid = [0.0, 0.05, 0.15, 0.25, 0.40, 0.60, 0.80, 1.00, 1.25, 1.50, 2.00, 2.50]
+        else:
+            grid = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.99, 1.01]
+
+        def _eval_vec(vec: Sequence[float]) -> Tuple[Tuple[int, float, float], float, float]:
+            tau_t = torch.tensor(vec, dtype=torch.float32).unsqueeze(1)
+            cond_early = (score_mat <= tau_t) if is_entropy else (score_mat >= tau_t)
+            cond_all = torch.cat([cond_early, true_tail], dim=0)
+            first_idx = torch.argmax(cond_all.to(torch.int64), dim=0)
+            acc_01 = float(correct_mat[first_idx, idx_ar].float().mean().item())
+            params_saved_pct = float((1.0 - ratio_tensor[first_idx].mean().item()) * 100.0)
+            feasible = 1 if params_saved_pct + 1e-9 >= float(min_params_saved) else 0
+            obj = (feasible, round(acc_01, 8), round(params_saved_pct, 6)) if feasible else (
+                0,
+                round(params_saved_pct, 6),
+                round(acc_01, 8),
+            )
+            return obj, acc_01, params_saved_pct
+
+        best_uni = [grid[0]] * n_early
+        best_uni_obj = _eval_vec(best_uni)[0]
+        for v in grid:
+            cand = [v] * n_early
+            obj = _eval_vec(cand)[0]
+            if obj > best_uni_obj:
+                best_uni_obj = obj
+                best_uni = cand
+
+        if is_entropy:
+            starts: List[List[float]] = [
+                best_uni,
+                [0.15 if i <= 1 else 0.60 for i in range(n_early)],
+                [0.80] * n_early,
+                [0.0 if i < max(1, n_early // 2) else 0.80 for i in range(n_early)],
+            ]
+        else:
+            starts = [
+                best_uni,
+                [0.95 if i == 0 else (0.85 if i == 1 else 0.65) for i in range(n_early)],
+                [0.70] * n_early,
+                [1.01 if i < max(1, n_early // 2) else 0.60 for i in range(n_early)],
+            ]
+
+        global_best_vec = list(best_uni)
+        global_best_obj = best_uni_obj
+
+        for init_vec in starts:
+            cur = list(init_vec)
+            cur_obj = _eval_vec(cur)[0]
+            for rnd in range(max(1, int(n_rounds))):
+                changed = False
+                order = list(range(n_early)) if rnd % 2 == 0 else list(reversed(range(n_early)))
+                for pos in order:
+                    best_val = cur[pos]
+                    best_local_obj = cur_obj
+                    for v in grid:
+                        trial = list(cur)
+                        trial[pos] = v
+                        obj = _eval_vec(trial)[0]
+                        if obj > best_local_obj:
+                            best_local_obj = obj
+                            best_val = v
+                    if best_local_obj > cur_obj:
+                        cur[pos] = best_val
+                        cur_obj = best_local_obj
+                        changed = True
+                if not changed:
+                    break
+            if cur_obj > global_best_obj:
+                global_best_obj = cur_obj
+                global_best_vec = list(cur)
+
+        best_thresholds: Dict[int, float] = {l: float(global_best_vec[i]) for i, l in enumerate(early_exits)}
+        best_thresholds[final_exit] = 1e6 if is_entropy else 0.0
+        val_metrics = self.evaluate_adaptive_inference(
+            val_logits, val_labels, criterion=criterion, exit_thresholds=best_thresholds
+        )
+        return best_thresholds, val_metrics
+
     # ==========================================================================
     # 6. TRUE WALL-CLOCK EARLY-EXIT LATENCY BENCHMARK (BATCH SIZE = 1)
     # ==========================================================================
@@ -619,6 +769,8 @@ class EarlyExitEvaluator:
         cal_sweep = report.get("calibrated", {}).get("global_sweep", [])
         heur = report.get("calibrated", {}).get("heuristic")
         heur_sweep = report.get("calibrated", {}).get("heuristic_epsilon_sweep", [])
+        tuned_pt = report.get("calibrated", report.get("uncalibrated", {})).get("tuned_per_exit")
+        custom_pt = report.get("calibrated", report.get("uncalibrated", {})).get("custom_per_exit")
 
         for ax, (x_key, x_label) in zip(axes, x_specs):
             if uncal_sweep:
@@ -654,6 +806,28 @@ class EarlyExitEvaluator:
                     zorder=6,
                     label=f"Heuristic (eps={heur.get('epsilon', 0.1):.2f})",
                 )
+            if tuned_pt is not None:
+                ax.scatter(
+                    [tuned_pt[x_key]],
+                    [tuned_pt["adaptive_accuracy"]],
+                    marker="D",
+                    s=95,
+                    color="#E69F00",
+                    edgecolor="#000000",
+                    zorder=7,
+                    label="Per-Exit Tuned (Val->Test)",
+                )
+            if custom_pt is not None:
+                ax.scatter(
+                    [custom_pt[x_key]],
+                    [custom_pt["adaptive_accuracy"]],
+                    marker="P",
+                    s=105,
+                    color="#CC3311",
+                    edgecolor="#000000",
+                    zorder=7,
+                    label="Per-Exit Custom",
+                )
             ax.set_xlabel(x_label)
             ax.set_ylabel("Adaptive Accuracy (%)")
             ax.grid(True, linestyle=":", alpha=0.5)
@@ -683,6 +857,9 @@ class EarlyExitEvaluator:
         benchmark_vanilla: bool = True,
         vanilla_backbone_name: str = "microsoft/layoutlmv3-base",
         num_classes: int = 16,
+        exit_thresholds: Optional[Dict[int, float]] = None,
+        tune_per_exit: bool = False,
+        min_params_saved: float = 0.0,
     ) -> Dict[str, Any]:
         """
         Execute the complete Hamed et al. evaluation protocol:
@@ -713,6 +890,13 @@ class EarlyExitEvaluator:
 
         temperatures: Optional[Dict[int, float]] = None
         heur_thresholds: Optional[Dict[int, float]] = None
+        tuned_thresholds: Optional[Dict[int, float]] = None
+
+        if exit_thresholds is not None:
+            uncal_custom = self.evaluate_adaptive_inference(
+                test_logits, test_labels, criterion=criterion, exit_thresholds=exit_thresholds
+            )
+            report["uncalibrated"]["custom_per_exit"] = uncal_custom
 
         if calibrate and val_loader is not None:
             val_logits, val_labels = self.collect_all_logits(val_loader)
@@ -758,13 +942,50 @@ class EarlyExitEvaluator:
                 "heuristic": heur_res,
                 "heuristic_epsilon_sweep": eps_sweep,
             }
+            if exit_thresholds is not None:
+                report["calibrated"]["custom_per_exit"] = self.evaluate_adaptive_inference(
+                    test_logits_cal, test_labels, criterion=criterion, exit_thresholds=exit_thresholds
+                )
+            if tune_per_exit:
+                tuned_thresholds, tuned_val_metrics = self.tune_per_exit_thresholds_from_val(
+                    val_logits_cal,
+                    val_labels,
+                    criterion=criterion,
+                    min_params_saved=min_params_saved,
+                )
+                tuned_test_res = self.evaluate_adaptive_inference(
+                    test_logits_cal, test_labels, criterion=criterion, exit_thresholds=tuned_thresholds
+                )
+                tuned_test_res["min_params_saved"] = float(min_params_saved)
+                tuned_test_res["val_metrics"] = tuned_val_metrics
+                report["calibrated"]["tuned_per_exit"] = tuned_test_res
+        elif tune_per_exit and val_loader is not None:
+            val_logits, val_labels = self.collect_all_logits(val_loader)
+            tuned_thresholds, tuned_val_metrics = self.tune_per_exit_thresholds_from_val(
+                val_logits,
+                val_labels,
+                criterion=criterion,
+                min_params_saved=min_params_saved,
+            )
+            tuned_test_res = self.evaluate_adaptive_inference(
+                test_logits, test_labels, criterion=criterion, exit_thresholds=tuned_thresholds
+            )
+            tuned_test_res["min_params_saved"] = float(min_params_saved)
+            tuned_test_res["val_metrics"] = tuned_val_metrics
+            report["num_val_samples"] = int(val_labels.numel())
+            report["uncalibrated"]["tuned_per_exit"] = tuned_test_res
 
         if benchmark_latency:
+            latency_thresholds = (
+                exit_thresholds
+                if exit_thresholds is not None
+                else (tuned_thresholds if tuned_thresholds is not None else heur_thresholds)
+            )
             report["latency_benchmark"] = self.benchmark_true_early_exit_latency(
                 dataloader=test_loader,
                 criterion=criterion,
                 threshold=threshold,
-                exit_thresholds=heur_thresholds if heur_thresholds is not None else None,
+                exit_thresholds=latency_thresholds,
                 temperatures=temperatures,
                 max_samples=latency_max_samples,
                 benchmark_vanilla=benchmark_vanilla,
@@ -800,6 +1021,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--criterion", type=str, default="max_confidence", choices=["max_confidence", "entropy", "top12_margin"])
     parser.add_argument("--threshold", type=float, default=0.8)
     parser.add_argument("--epsilon", type=float, default=0.1)
+    parser.add_argument("--exit_thresholds", type=str, default=None)
+    parser.add_argument("--tune_per_exit_thresholds", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--min_params_saved", type=float, default=0.0)
     parser.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sweep", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--benchmark_latency", action=argparse.BooleanOptionalAction, default=False)
@@ -849,13 +1073,14 @@ def main() -> None:
     else:
         val_loader = (
             build_cached_eval_loader(args.data_dir, split="val", batch_size=args.batch_size, max_samples=args.max_samples)
-            if args.calibrate
+            if (args.calibrate or args.tune_per_exit_thresholds)
             else None
         )
         test_loader = build_cached_eval_loader(
             args.data_dir, split="test", batch_size=args.batch_size, max_samples=args.max_samples
         )
 
+    exit_thr_map = parse_exit_thresholds(args.exit_thresholds)
     report = evaluator.run_full_evaluation(
         test_loader=test_loader,
         val_loader=val_loader,
@@ -869,6 +1094,9 @@ def main() -> None:
         benchmark_vanilla=args.benchmark_vanilla,
         vanilla_backbone_name=args.vanilla_backbone_name,
         num_classes=args.num_classes,
+        exit_thresholds=exit_thr_map,
+        tune_per_exit=args.tune_per_exit_thresholds,
+        min_params_saved=args.min_params_saved,
     )
     print(f"[Model={resolved_type}] Evaluated {report['num_test_samples']} test samples.")
     for l_str, m in report["uncalibrated"]["static"].items():
