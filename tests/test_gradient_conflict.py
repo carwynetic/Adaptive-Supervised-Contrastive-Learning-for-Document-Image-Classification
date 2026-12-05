@@ -568,12 +568,39 @@ def test_separated_configs_and_cli_isolation() -> None:
     assert cfg.stage2.label_smoothing == 0.1
 
     parser = root_main.build_parser()
-    parsed = parser.parse_args(["--mode", "run_both", "--s1_lr", "1e-5", "--s1_warmup_ratio", "0.2", "--s2_label_smoothing", "0.0"])
+    parsed = parser.parse_args(
+        [
+            "--mode",
+            "run_both",
+            "--s1_lr",
+            "1e-5",
+            "--s1_warmup_ratio",
+            "0.2",
+            "--s1_blur_sigma",
+            "0.5",
+            "3.0",
+            "--s2_label_smoothing",
+            "0.0",
+            "--per_exit_lower_bounds",
+            "1:0.65,4:0.65,8:0.65,10:0.65",
+            "--max_avg_exit_layer",
+            "5.5",
+            "--per_exit_search_mode",
+            "exhaustive",
+            "--per_exit_grid_step",
+            "0.05",
+        ]
+    )
     assert parsed.ee_lr == 1e-4
     assert parsed.ee_warmup_ratio == 0.0
     assert parsed.s1_lr == 1e-5
     assert parsed.s1_warmup_ratio == 0.2
+    assert root_main._resolve_blur_sigma(parsed, cfg.stage1) == (0.5, 3.0)
     assert parsed.s2_label_smoothing == 0.0
+    assert parsed.per_exit_lower_bounds == "1:0.65,4:0.65,8:0.65,10:0.65"
+    assert parsed.max_avg_exit_layer == 5.5
+    assert parsed.per_exit_search_mode == "exhaustive"
+    assert parsed.per_exit_grid_step == 0.05
 
     mod = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
     groups = build_adamw_param_groups(mod.named_parameters(), weight_decay=1e-4, exclude_bias_norm=True)
@@ -1227,3 +1254,50 @@ def test_no_comments_or_docstrings_in_new_files() -> None:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 assert ast.get_docstring(node) is None, f"Docstring found on {node.name} in {fpath}"
+
+
+def test_exhaustive_per_exit_gridsearch_with_bounds_and_speed_constraint() -> None:
+    from model.DIC import DIC
+    from train_test.evaluate import EarlyExitEvaluator, parse_exit_thresholds
+
+    model = DIC(num_classes=4, exit_layers=(1, 4, 8, 12), projection_dim=16)
+    evaluator = EarlyExitEvaluator(model=model, exit_layers=(1, 4, 8, 12), device="cpu", use_amp=False)
+
+    n = 10
+    labels = torch.zeros(n, dtype=torch.long)
+    val_logits = {
+        1: torch.full((n, 4), -5.0),
+        4: torch.full((n, 4), -5.0),
+        8: torch.full((n, 4), -5.0),
+        12: torch.full((n, 4), -5.0),
+    }
+    for i in range(n):
+        if i < 5:
+            val_logits[1][i, 0] = 3.0
+            val_logits[4][i, 0] = 3.0
+            val_logits[8][i, 0] = 3.0
+            val_logits[12][i, 0] = 3.0
+        else:
+            val_logits[1][i, 1] = 2.0
+            val_logits[4][i, 0] = 3.5
+            val_logits[8][i, 0] = 3.5
+            val_logits[12][i, 1] = 3.5
+
+    lbs = parse_exit_thresholds("1:0.75,4:0.65,8:0.65")
+    assert lbs == {1: 0.75, 4: 0.65, 8: 0.65}
+    thresholds, val_metrics = evaluator.tune_per_exit_thresholds_from_val(
+        val_logits=val_logits,
+        val_labels=labels,
+        criterion="max_confidence",
+        lower_bounds=lbs,
+        max_avg_exit_layer=4.0,
+        search_mode="exhaustive",
+        grid_step=0.05,
+    )
+    assert thresholds[1] >= 0.75
+    assert thresholds[4] >= 0.65
+    assert thresholds[8] >= 0.65
+    assert thresholds[12] == 0.0
+    assert val_metrics["feasible_constraint"] is True
+    assert val_metrics["avg_exit_layer"] <= 4.0 + 1e-6
+    assert val_metrics["adaptive_accuracy"] == pytest.approx(100.0, abs=1e-4)

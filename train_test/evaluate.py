@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -447,10 +448,15 @@ class EarlyExitEvaluator:
         min_params_saved: float = 0.0,
         candidate_grid: Optional[Sequence[float]] = None,
         n_rounds: int = 4,
+        lower_bounds: Optional[Dict[int, float]] = None,
+        max_avg_exit_layer: Optional[float] = None,
+        search_mode: str = "coordinate",
+        grid_step: float = 0.05,
     ) -> Tuple[Dict[int, float], Dict[str, Any]]:
         """
-        Optimize per-exit thresholds strictly on validation logits via multi-start coordinate search
-        to maximize adaptive accuracy (breaking ties by params reduction) subject to `min_params_saved`.
+        Optimize per-exit thresholds strictly on validation logits via multi-start coordinate
+        search or exhaustive Cartesian grid search to maximize adaptive accuracy subject to
+        `min_params_saved`, `max_avg_exit_layer`, and optional per-exit `lower_bounds`.
         """
         exits = list(self.exit_layers)
         final_exit = exits[-1]
@@ -482,88 +488,183 @@ class EarlyExitEvaluator:
             dim=0,
         )
         ratio_tensor = torch.tensor([float(self.param_ratios.get(l, 1.0)) for l in exits], dtype=torch.float32)
+        layer_tensor = torch.tensor([float(l) for l in exits], dtype=torch.float32)
         true_tail = torch.ones((1, n_samples), dtype=torch.bool)
 
         if candidate_grid is not None:
-            grid = [float(v) for v in candidate_grid]
+            base_grid = [float(v) for v in candidate_grid]
         elif is_entropy:
-            grid = [0.0, 0.05, 0.15, 0.25, 0.40, 0.60, 0.80, 1.00, 1.25, 1.50, 2.00, 2.50]
+            base_grid = [0.0, 0.05, 0.15, 0.25, 0.40, 0.60, 0.80, 1.00, 1.25, 1.50, 2.00, 2.50]
         else:
-            grid = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.99, 1.01]
+            step = max(1e-3, float(grid_step))
+            if lower_bounds is not None or search_mode == "exhaustive":
+                n_pts = max(1, int(round(1.0 / step)))
+                base_grid = [round(min(1.0, i * step), 6) for i in range(1, n_pts + 1)]
+                if base_grid[-1] < 1.0:
+                    base_grid.append(1.0)
+            else:
+                base_grid = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.99, 1.01]
 
-        def _eval_vec(vec: Sequence[float]) -> Tuple[Tuple[int, float, float], float, float]:
+        per_exit_grids: List[List[float]] = []
+        for l in early_exits:
+            if lower_bounds is not None and l in lower_bounds and not is_entropy:
+                lb = max(0.0, min(1.0, float(lower_bounds[l])))
+                step = max(1e-3, float(grid_step))
+                pts = [round(lb, 6)]
+                k_start = int(math.floor(lb / step)) + 1
+                val = round(k_start * step, 6)
+                while val < 1.0 - 1e-7:
+                    if val > lb + 1e-7:
+                        pts.append(val)
+                    k_start += 1
+                    val = round(k_start * step, 6)
+                if pts[-1] < 1.0 - 1e-7:
+                    pts.append(1.0)
+                per_exit_grids.append(pts)
+            elif lower_bounds is not None and l in lower_bounds and is_entropy:
+                lb = float(lower_bounds[l])
+                pts = [v for v in base_grid if v + 1e-9 >= lb]
+                if not pts:
+                    pts = [lb]
+                per_exit_grids.append(pts)
+            else:
+                per_exit_grids.append(list(base_grid))
+
+        def _is_feasible(avg_l: float, params_saved_pct: float) -> bool:
+            ok_params = params_saved_pct + 1e-9 >= float(min_params_saved)
+            ok_avg_l = True if max_avg_exit_layer is None else (avg_l <= float(max_avg_exit_layer) + 1e-9)
+            return bool(ok_params and ok_avg_l)
+
+        def _score_tuple(acc_01: float, avg_l: float, params_saved_pct: float) -> Tuple[int, float, float, float]:
+            feasible = 1 if _is_feasible(avg_l, params_saved_pct) else 0
+            if feasible:
+                return (1, round(acc_01, 8), round(-avg_l, 6), round(params_saved_pct, 6))
+            return (0, round(-avg_l, 6), round(params_saved_pct, 6), round(acc_01, 8))
+
+        def _eval_vec(vec: Sequence[float]) -> Tuple[Tuple[int, float, float, float], float, float, float]:
             tau_t = torch.tensor(vec, dtype=torch.float32).unsqueeze(1)
             cond_early = (score_mat <= tau_t) if is_entropy else (score_mat >= tau_t)
             cond_all = torch.cat([cond_early, true_tail], dim=0)
             first_idx = torch.argmax(cond_all.to(torch.int64), dim=0)
             acc_01 = float(correct_mat[first_idx, idx_ar].float().mean().item())
             params_saved_pct = float((1.0 - ratio_tensor[first_idx].mean().item()) * 100.0)
-            feasible = 1 if params_saved_pct + 1e-9 >= float(min_params_saved) else 0
-            obj = (feasible, round(acc_01, 8), round(params_saved_pct, 6)) if feasible else (
-                0,
-                round(params_saved_pct, 6),
-                round(acc_01, 8),
-            )
-            return obj, acc_01, params_saved_pct
+            avg_l = float(layer_tensor[first_idx].mean().item())
+            return _score_tuple(acc_01, avg_l, params_saved_pct), acc_01, params_saved_pct, avg_l
 
-        best_uni = [grid[0]] * n_early
-        best_uni_obj = _eval_vec(best_uni)[0]
-        for v in grid:
-            cand = [v] * n_early
-            obj = _eval_vec(cand)[0]
-            if obj > best_uni_obj:
-                best_uni_obj = obj
-                best_uni = cand
+        mode_norm = str(search_mode).lower().strip()
+        if mode_norm not in ("coordinate", "exhaustive"):
+            raise ValueError(f"Unsupported per-exit search_mode: {search_mode}")
 
-        if is_entropy:
-            starts: List[List[float]] = [
-                best_uni,
-                [0.15 if i <= 1 else 0.60 for i in range(n_early)],
-                [0.80] * n_early,
-                [0.0 if i < max(1, n_early // 2) else 0.80 for i in range(n_early)],
-            ]
+        global_best_vec: List[float] = [g[0] for g in per_exit_grids]
+        global_best_obj = _eval_vec(global_best_vec)[0]
+
+        if mode_norm == "exhaustive":
+            total_combos = 1
+            for g in per_exit_grids:
+                total_combos *= len(g)
+            if total_combos > 500_000:
+                raise ValueError(
+                    f"Exhaustive per-exit grid has {total_combos} combinations (> 500,000 limit). "
+                    "Increase --per_exit_grid_step or raise --per_exit_lower_bounds."
+                )
+            grid_tensors = [torch.tensor(g, dtype=torch.float32) for g in per_exit_grids]
+            mesh = torch.meshgrid(*grid_tensors, indexing="ij")
+            all_combos = torch.stack([m.reshape(-1) for m in mesh], dim=1)
+            chunk_size = 4096
+            true_tail_chunk_base = torch.ones((1, 1, n_samples), dtype=torch.bool)
+            for s_idx in range(0, int(all_combos.size(0)), chunk_size):
+                c_vec = all_combos[s_idx : s_idx + chunk_size]
+                c_tau = c_vec.unsqueeze(-1)
+                cond_early = (score_mat.unsqueeze(0) <= c_tau) if is_entropy else (score_mat.unsqueeze(0) >= c_tau)
+                tail_rep = true_tail_chunk_base.expand(int(c_vec.size(0)), 1, n_samples)
+                cond_all = torch.cat([cond_early, tail_rep], dim=1)
+                first_idx = torch.argmax(cond_all.to(torch.int64), dim=1)
+                accs = correct_mat[first_idx, idx_ar.unsqueeze(0)].float().mean(dim=1)
+                params_saved = (1.0 - ratio_tensor[first_idx].mean(dim=1)) * 100.0
+                avg_ls = layer_tensor[first_idx].mean(dim=1)
+
+                feas_mask = params_saved + 1e-9 >= float(min_params_saved)
+                if max_avg_exit_layer is not None:
+                    feas_mask = feas_mask & (avg_ls <= float(max_avg_exit_layer) + 1e-9)
+
+                if feas_mask.any():
+                    cand_indices = torch.nonzero(feas_mask, as_tuple=False).squeeze(-1).tolist()
+                else:
+                    cand_indices = list(range(int(c_vec.size(0))))
+
+                for j in cand_indices:
+                    cand_obj = _score_tuple(
+                        float(accs[j].item()),
+                        float(avg_ls[j].item()),
+                        float(params_saved[j].item()),
+                    )
+                    if cand_obj > global_best_obj:
+                        global_best_obj = cand_obj
+                        global_best_vec = [round(float(x), 6) for x in c_vec[j].tolist()]
         else:
+            best_uni = [max(per_exit_grids[i][0], min(per_exit_grids[i][-1], v)) for i, v in enumerate([per_exit_grids[0][0]] * n_early)]
+            best_uni_obj = _eval_vec(best_uni)[0]
+            for v in base_grid:
+                cand = [min(per_exit_grids[i], key=lambda gv: abs(gv - v)) for i in range(n_early)]
+                obj = _eval_vec(cand)[0]
+                if obj > best_uni_obj:
+                    best_uni_obj = obj
+                    best_uni = cand
+
+            if is_entropy:
+                raw_starts: List[List[float]] = [
+                    best_uni,
+                    [0.15 if i <= 1 else 0.60 for i in range(n_early)],
+                    [0.80] * n_early,
+                    [0.0 if i < max(1, n_early // 2) else 0.80 for i in range(n_early)],
+                ]
+            else:
+                raw_starts = [
+                    best_uni,
+                    [0.95 if i == 0 else (0.85 if i == 1 else 0.65) for i in range(n_early)],
+                    [0.70] * n_early,
+                    [1.0 if i < max(1, n_early // 2) else 0.60 for i in range(n_early)],
+                ]
             starts = [
-                best_uni,
-                [0.95 if i == 0 else (0.85 if i == 1 else 0.65) for i in range(n_early)],
-                [0.70] * n_early,
-                [1.01 if i < max(1, n_early // 2) else 0.60 for i in range(n_early)],
+                [min(per_exit_grids[i], key=lambda gv: abs(gv - st[i])) for i in range(n_early)]
+                for st in raw_starts
             ]
 
-        global_best_vec = list(best_uni)
-        global_best_obj = best_uni_obj
+            global_best_vec = list(best_uni)
+            global_best_obj = best_uni_obj
 
-        for init_vec in starts:
-            cur = list(init_vec)
-            cur_obj = _eval_vec(cur)[0]
-            for rnd in range(max(1, int(n_rounds))):
-                changed = False
-                order = list(range(n_early)) if rnd % 2 == 0 else list(reversed(range(n_early)))
-                for pos in order:
-                    best_val = cur[pos]
-                    best_local_obj = cur_obj
-                    for v in grid:
-                        trial = list(cur)
-                        trial[pos] = v
-                        obj = _eval_vec(trial)[0]
-                        if obj > best_local_obj:
-                            best_local_obj = obj
-                            best_val = v
-                    if best_local_obj > cur_obj:
-                        cur[pos] = best_val
-                        cur_obj = best_local_obj
-                        changed = True
-                if not changed:
-                    break
-            if cur_obj > global_best_obj:
-                global_best_obj = cur_obj
-                global_best_vec = list(cur)
+            for init_vec in starts:
+                cur = list(init_vec)
+                cur_obj = _eval_vec(cur)[0]
+                for rnd in range(max(1, int(n_rounds))):
+                    changed = False
+                    order = list(range(n_early)) if rnd % 2 == 0 else list(reversed(range(n_early)))
+                    for pos in order:
+                        best_val = cur[pos]
+                        best_local_obj = cur_obj
+                        for v in per_exit_grids[pos]:
+                            trial = list(cur)
+                            trial[pos] = v
+                            obj = _eval_vec(trial)[0]
+                            if obj > best_local_obj:
+                                best_local_obj = obj
+                                best_val = v
+                        if best_local_obj > cur_obj:
+                            cur[pos] = best_val
+                            cur_obj = best_local_obj
+                            changed = True
+                    if not changed:
+                        break
+                if cur_obj > global_best_obj:
+                    global_best_obj = cur_obj
+                    global_best_vec = list(cur)
 
         best_thresholds: Dict[int, float] = {l: float(global_best_vec[i]) for i, l in enumerate(early_exits)}
         best_thresholds[final_exit] = 1e6 if is_entropy else 0.0
         val_metrics = self.evaluate_adaptive_inference(
             val_logits, val_labels, criterion=criterion, exit_thresholds=best_thresholds
         )
+        val_metrics["feasible_constraint"] = bool(global_best_obj[0] == 1)
         return best_thresholds, val_metrics
 
     # ==========================================================================
@@ -860,6 +961,10 @@ class EarlyExitEvaluator:
         exit_thresholds: Optional[Dict[int, float]] = None,
         tune_per_exit: bool = False,
         min_params_saved: float = 0.0,
+        per_exit_lower_bounds: Optional[Dict[int, float]] = None,
+        max_avg_exit_layer: Optional[float] = None,
+        per_exit_search_mode: str = "coordinate",
+        per_exit_grid_step: float = 0.05,
     ) -> Dict[str, Any]:
         """
         Execute the complete Hamed et al. evaluation protocol:
@@ -952,11 +1057,17 @@ class EarlyExitEvaluator:
                     val_labels,
                     criterion=criterion,
                     min_params_saved=min_params_saved,
+                    lower_bounds=per_exit_lower_bounds,
+                    max_avg_exit_layer=max_avg_exit_layer,
+                    search_mode=per_exit_search_mode,
+                    grid_step=per_exit_grid_step,
                 )
                 tuned_test_res = self.evaluate_adaptive_inference(
                     test_logits_cal, test_labels, criterion=criterion, exit_thresholds=tuned_thresholds
                 )
                 tuned_test_res["min_params_saved"] = float(min_params_saved)
+                tuned_test_res["max_avg_exit_layer"] = max_avg_exit_layer
+                tuned_test_res["search_mode"] = per_exit_search_mode
                 tuned_test_res["val_metrics"] = tuned_val_metrics
                 report["calibrated"]["tuned_per_exit"] = tuned_test_res
         elif tune_per_exit and val_loader is not None:
@@ -966,11 +1077,17 @@ class EarlyExitEvaluator:
                 val_labels,
                 criterion=criterion,
                 min_params_saved=min_params_saved,
+                lower_bounds=per_exit_lower_bounds,
+                max_avg_exit_layer=max_avg_exit_layer,
+                search_mode=per_exit_search_mode,
+                grid_step=per_exit_grid_step,
             )
             tuned_test_res = self.evaluate_adaptive_inference(
                 test_logits, test_labels, criterion=criterion, exit_thresholds=tuned_thresholds
             )
             tuned_test_res["min_params_saved"] = float(min_params_saved)
+            tuned_test_res["max_avg_exit_layer"] = max_avg_exit_layer
+            tuned_test_res["search_mode"] = per_exit_search_mode
             tuned_test_res["val_metrics"] = tuned_val_metrics
             report["num_val_samples"] = int(val_labels.numel())
             report["uncalibrated"]["tuned_per_exit"] = tuned_test_res

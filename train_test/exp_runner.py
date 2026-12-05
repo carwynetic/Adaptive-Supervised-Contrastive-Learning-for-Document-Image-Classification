@@ -27,7 +27,11 @@ from data_processing.data_processing import (
 from model.DIC import DIC
 from model.DIC_without_groupwise import DICWithoutGroupwise
 from model.modules.ee_modules import EarlyExitPolicy, ExitConfig, TemperatureScaler, compute_ece
-from model.modules.layoutlmv3 import LayoutLMv3EEForSequenceClassification
+from model.modules.layoutlmv3 import (
+    LayoutLMv3EEForSequenceClassification,
+    _DEFAULT_CHECKPOINT_DIR,
+    _ensure_local_checkpoint,
+)
 from utils.config import build_adamw_param_groups
 from utils.gradient_conflict import (
     GradientConflictProber,
@@ -187,7 +191,13 @@ def _init_exp3_distributed(device_str: str) -> Tuple[bool, int, int, int, torch.
         backend = "gloo"
     we_init = False
     if not dist.is_initialized():
-        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
+        if use_cuda:
+            try:
+                dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4), device_id=dev)
+            except TypeError:
+                dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
+        else:
+            dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
         we_init = True
     return True, rank, local_rank, world_size, dev, we_init
 
@@ -485,7 +495,7 @@ def _build_loaders(
         max_samples=max_samples,
         n_views=n_views,
     )
-    pin = torch.cuda.is_available()
+    pin = torch.cuda.is_available() and dist_world_size <= 1
     worker_init = _SeededWorkerInit(seed) if num_workers > 0 else None
     val_worker_init = _SeededWorkerInit(seed + 10000) if num_workers > 0 else None
     train_gen = torch.Generator().manual_seed(seed)
@@ -1970,6 +1980,10 @@ def _run_exp3_groupwise_impl(
         group_specs.append((f"group{idx + 1}", prev_boundary, exit_l))
         prev_boundary = exit_l
     groups = {g_name: (target_exit,) for g_name, _, target_exit in group_specs}
+    if is_dist:
+        if is_main:
+            _ensure_local_checkpoint(_DEFAULT_CHECKPOINT_DIR)
+        dist.barrier()
     model = DIC(
         num_classes=num_classes,
         exit_layers=sorted_exits,
@@ -1982,6 +1996,8 @@ def _run_exp3_groupwise_impl(
     if is_dist:
         for t in list(model.parameters()) + list(model.buffers()):
             dist.broadcast(t.data, src=0)
+        if dist_rank > 0:
+            set_seed(seed + dist_rank * 1000)
 
     exit_weights = compute_exit_weights(
         model=model,
@@ -2154,8 +2170,10 @@ def _run_exp3_groupwise_impl(
                 scalers[g_name].load_state_dict(saved_scalers[g_name])
         stage1_done_saved = bool(ck1.get("stage1_done", False))
         stage1_early_stopped = bool(ck1.get("stage1_early_stopped", False))
+        saved_epoch = int(ck1.get("epoch", 0))
+        skip_s1 = stage1_early_stopped or (stage1_done_saved and saved_epoch >= epochs)
         epochs_no_improve = int(ck1.get("epochs_no_improve", 0))
-        start_epoch = (epochs + 1) if stage1_done_saved else (int(ck1.get("epoch", 0)) + 1)
+        start_epoch = (epochs + 1) if skip_s1 else (saved_epoch + 1)
         global_step = int(ck1.get("global_step", 0))
         best_s1_val_loss = float(ck1.get("best_s1_val_loss", ck1.get("best_s1_loss", float("inf"))))
         epoch_logs = list(ck1.get("epoch_logs", []))
@@ -2450,7 +2468,6 @@ def _run_exp3_groupwise_impl(
         gc.collect()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        dist.barrier()
         return {"experiment": "exp3_groupwise", "rank": dist_rank, "delegated_to_rank0": True}
 
     if landscape is None and landscape_grid_size > 0 and probe_every_n_steps > 0:
@@ -2502,6 +2519,7 @@ def _run_exp3_groupwise_impl(
             {
                 "epoch": epochs,
                 "stage1_done": True,
+                "stage1_early_stopped": stage1_early_stopped,
                 "global_step": global_step,
                 "best_s1_val_loss": best_s1_val_loss,
                 "model_state_dict": model.state_dict(),
@@ -2634,8 +2652,6 @@ def _run_exp3_groupwise_impl(
                 gc.collect()
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
-                if is_dist:
-                    dist.barrier()
                 return paused_payload
 
     payload = _build_exp3_payload(paused_early=False, paused_stage=None)
@@ -2646,8 +2662,6 @@ def _run_exp3_groupwise_impl(
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
-    if is_dist:
-        dist.barrier()
     return payload
 
 
