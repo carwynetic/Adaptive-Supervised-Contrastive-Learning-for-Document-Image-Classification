@@ -48,6 +48,9 @@ class Stage1SupConConfig:
     micro_batch_size: int = 0
     max_run_hours: Optional[float] = None
     recompute: bool = False
+    word_dropout_prob: float = 0.0
+    bbox_jitter: int = 0
+    early_stopping_patience: int = 0
     sampler: str = "pk"
     pk_p: int = 8
     pk_k: int = 2

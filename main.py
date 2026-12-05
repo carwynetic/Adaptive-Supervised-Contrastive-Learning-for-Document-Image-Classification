@@ -24,6 +24,17 @@ def _arg(args: argparse.Namespace, primary: str, fallback: str | None, default: 
     return default
 
 
+def _resolve_blur_sigma(args: argparse.Namespace, s1_def: Stage1SupConConfig) -> tuple[float, float]:
+    raw = _arg(args, "s1_blur_sigma", None, list(s1_def.blur_sigma))
+    vals = list(raw)
+    if len(vals) != 2:
+        raise ValueError(f"--s1_blur_sigma requires 2 values (min max), got {vals}")
+    lo, hi = float(vals[0]), float(vals[1])
+    if lo <= 0.0 or lo > hi:
+        raise ValueError(f"--s1_blur_sigma must satisfy 0 < min <= max, got ({lo}, {hi})")
+    return (lo, hi)
+
+
 def _run_standard_train(args: argparse.Namespace) -> None:
     from data_processing import get_transforms
     from model import DIC, DICWithoutGroupwise
@@ -90,7 +101,7 @@ def _run_standard_train(args: argparse.Namespace) -> None:
         p_erase=s1_erase,
         noise_std=s1_noise,
         p_blur=s1_blur,
-        blur_sigma=s1_def.blur_sigma,
+        blur_sigma=_resolve_blur_sigma(args, s1_def),
     )
 
     if args.dry_run:
@@ -237,6 +248,7 @@ def _run_eval_for_checkpoint(
         EarlyExitEvaluator,
         build_cached_eval_loader,
         load_model_for_evaluation,
+        parse_exit_thresholds,
     )
 
     out_dir_path = Path(eval_out_dir)
@@ -250,6 +262,13 @@ def _run_eval_for_checkpoint(
     calibrate = _arg(args, "calibrate", None, s2_def.calibrate_temperature)
     epsilon = _arg(args, "epsilon", None, 0.1)
     benchmark_latency = _arg(args, "benchmark_latency", None, False)
+    tune_per_exit = bool(_arg(args, "tune_per_exit_thresholds", None, False))
+    min_params_saved = float(_arg(args, "min_params_saved", None, 0.0))
+    exit_thr_map = parse_exit_thresholds(_arg(args, "exit_thresholds", None, None))
+    per_exit_lower_bounds = parse_exit_thresholds(_arg(args, "per_exit_lower_bounds", None, None))
+    max_avg_exit_layer = _arg(args, "max_avg_exit_layer", None, None)
+    per_exit_search_mode = str(_arg(args, "per_exit_search_mode", None, "coordinate"))
+    per_exit_grid_step = float(_arg(args, "per_exit_grid_step", None, 0.05))
 
     model, resolved_type = load_model_for_evaluation(
         model_type=model_type,
@@ -275,7 +294,7 @@ def _run_eval_for_checkpoint(
                 "labels": torch.tensor([0, 5, 10, 15]),
             }
         ]
-        val_loader = dummy_loader if calibrate else None
+        val_loader = dummy_loader if (calibrate or tune_per_exit) else None
         test_loader = dummy_loader
     else:
         val_loader = (
@@ -286,7 +305,7 @@ def _run_eval_for_checkpoint(
                 num_workers=args.num_workers,
                 max_samples=args.max_samples,
             )
-            if calibrate
+            if (calibrate or tune_per_exit)
             else None
         )
         test_loader = build_cached_eval_loader(
@@ -306,6 +325,13 @@ def _run_eval_for_checkpoint(
         calibrate=calibrate,
         output_dir=eval_out_dir,
         benchmark_latency=benchmark_latency,
+        exit_thresholds=exit_thr_map,
+        tune_per_exit=tune_per_exit,
+        min_params_saved=min_params_saved,
+        per_exit_lower_bounds=per_exit_lower_bounds,
+        max_avg_exit_layer=max_avg_exit_layer,
+        per_exit_search_mode=per_exit_search_mode,
+        per_exit_grid_step=per_exit_grid_step,
     )
 
     print(f"[Model={resolved_type}] Evaluated {report['num_test_samples']} samples.")
@@ -333,8 +359,26 @@ def _run_eval_for_checkpoint(
         h = report["calibrated"]["heuristic"]
         print(
             f"[Cal Heuristic eps={h['epsilon']:.2f}] Acc={h['adaptive_accuracy']:.2f}% "
-            f"| ECE={h['ece']:.4f} | ParamsSaved={h['params_reduction']:.2f}% "
+            f"| F1={h['f1_macro']:.4f} | NLL={h['nll']:.4f} | ECE={h['ece']:.4f} "
+            f"| AvgL={h['avg_exit_layer']:.2f} | ParamsSaved={h['params_reduction']:.2f}% "
             f"| RelLatSaved={h['relative_latency_reduction']:.2f}%"
+        )
+    sec_key = "calibrated" if "calibrated" in report else "uncalibrated"
+    if "tuned_per_exit" in report[sec_key]:
+        tp = report[sec_key]["tuned_per_exit"]
+        print(
+            f"[Per-Exit Tuned ({sec_key})] thresholds={tp['exit_thresholds']} | "
+            f"Acc={tp['adaptive_accuracy']:.2f}% | F1={tp['f1_macro']:.4f} | NLL={tp['nll']:.4f} "
+            f"| ECE={tp['ece']:.4f} | AvgL={tp['avg_exit_layer']:.2f} "
+            f"| ParamsSaved={tp['params_reduction']:.2f}% | RelLatSaved={tp['relative_latency_reduction']:.2f}%"
+        )
+    if "custom_per_exit" in report[sec_key]:
+        cp = report[sec_key]["custom_per_exit"]
+        print(
+            f"[Per-Exit Custom ({sec_key})] thresholds={cp['exit_thresholds']} | "
+            f"Acc={cp['adaptive_accuracy']:.2f}% | F1={cp['f1_macro']:.4f} | NLL={cp['nll']:.4f} "
+            f"| ECE={cp['ece']:.4f} | AvgL={cp['avg_exit_layer']:.2f} "
+            f"| ParamsSaved={cp['params_reduction']:.2f}% | RelLatSaved={cp['relative_latency_reduction']:.2f}%"
         )
     if "latency_benchmark" in report:
         lb = report["latency_benchmark"]
@@ -423,7 +467,7 @@ def _run_exp2_from_args(args: argparse.Namespace) -> None:
         max_shear=_arg(args, "s1_max_shear", None, s1_def.max_shear),
         brightness_range=s1_def.brightness_range,
         p_blur=_arg(args, "s1_p_blur", None, s1_def.p_blur),
-        blur_sigma=s1_def.blur_sigma,
+        blur_sigma=_resolve_blur_sigma(args, s1_def),
         noise_std=_arg(args, "s1_noise_std", None, s1_def.noise_std),
         p_erase=_arg(args, "s1_p_erase", None, s1_def.p_erase),
         epochs_stage2=_arg(args, "s2_epochs", "epochs_stage2", s2_def.epochs),
@@ -486,7 +530,7 @@ def _run_exp3_from_args(args: argparse.Namespace) -> None:
         max_shear=_arg(args, "s1_max_shear", None, s1_def.max_shear),
         brightness_range=s1_def.brightness_range,
         p_blur=_arg(args, "s1_p_blur", None, s1_def.p_blur),
-        blur_sigma=s1_def.blur_sigma,
+        blur_sigma=_resolve_blur_sigma(args, s1_def),
         noise_std=_arg(args, "s1_noise_std", None, s1_def.noise_std),
         p_erase=_arg(args, "s1_p_erase", None, s1_def.p_erase),
         epochs_stage2=_arg(args, "s2_epochs", "epochs_stage2", s2_def.epochs),
@@ -514,6 +558,9 @@ def _run_exp3_from_args(args: argparse.Namespace) -> None:
         micro_batch_size=_arg(args, "s1_micro_batch_size", None, s1_def.micro_batch_size),
         max_run_hours=_arg(args, "max_run_hours", None, s1_def.max_run_hours),
         recompute=_arg(args, "s1_recompute", None, s1_def.recompute),
+        word_dropout_prob=_arg(args, "s1_word_dropout", None, s1_def.word_dropout_prob),
+        bbox_jitter=_arg(args, "s1_bbox_jitter", None, s1_def.bbox_jitter),
+        early_stopping_patience=_arg(args, "s1_early_stopping_patience", None, s1_def.early_stopping_patience),
     )
 
 
@@ -697,8 +744,12 @@ def build_parser() -> argparse.ArgumentParser:
     s1_grp.add_argument("--s1_max_grad_norm", type=float, default=s1_def.max_grad_norm)
     s1_grp.add_argument("--s1_max_shear", type=float, default=s1_def.max_shear)
     s1_grp.add_argument("--s1_p_blur", type=float, default=s1_def.p_blur)
+    s1_grp.add_argument("--s1_blur_sigma", type=float, nargs=2, default=list(s1_def.blur_sigma), metavar=("MIN", "MAX"))
     s1_grp.add_argument("--s1_noise_std", type=float, default=s1_def.noise_std)
     s1_grp.add_argument("--s1_p_erase", type=float, default=s1_def.p_erase)
+    s1_grp.add_argument("--s1_word_dropout", type=float, default=s1_def.word_dropout_prob)
+    s1_grp.add_argument("--s1_bbox_jitter", type=int, default=s1_def.bbox_jitter)
+    s1_grp.add_argument("--s1_early_stopping_patience", type=int, default=s1_def.early_stopping_patience)
     s1_grp.add_argument("--s1_exit_weighting", type=str, default=s1_def.exit_weighting, choices=["uniform", "subgraph_paper", "subgraph_repo"])
     s1_grp.add_argument("--s1_gamma", type=float, default=s1_def.gamma)
 
@@ -736,6 +787,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--criterion", type=str, default="max_confidence", choices=["max_confidence", "entropy", "top12_margin"])
     parser.add_argument("--threshold", type=float, default=0.8)
     parser.add_argument("--epsilon", type=float, default=0.1)
+    parser.add_argument("--exit_thresholds", type=str, default=None)
+    parser.add_argument("--tune_per_exit_thresholds", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--min_params_saved", type=float, default=0.0)
+    parser.add_argument("--per_exit_lower_bounds", type=str, default=None)
+    parser.add_argument("--max_avg_exit_layer", type=float, default=None)
+    parser.add_argument("--per_exit_search_mode", type=str, default="coordinate", choices=["coordinate", "exhaustive"])
+    parser.add_argument("--per_exit_grid_step", type=float, default=0.05)
     parser.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=s2_def.calibrate_temperature)
     parser.add_argument("--benchmark_latency", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--sweep", action=argparse.BooleanOptionalAction, default=True)
