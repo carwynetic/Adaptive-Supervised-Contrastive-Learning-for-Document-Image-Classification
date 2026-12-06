@@ -1438,8 +1438,8 @@ def run_exp2_supcon(
             pk_k=pk_k,
             transform=aug_tf,
             n_views=n_views,
-            dist_rank=dist_rank,
-            dist_world_size=dist_world_size,
+            dist_rank=0,
+            dist_world_size=1,
         )
 
         stage1_named_params = [
@@ -3278,8 +3278,6 @@ def _run_exp3_groupwise_impl(
             },
             s1_ckpt,
         )
-    if is_dist:
-        dist.barrier()
 
     if want_stage2:
         if not (resume and s2_ckpt.exists()):
@@ -3299,8 +3297,8 @@ def _run_exp3_groupwise_impl(
             num_classes=num_classes,
             seed=seed,
             transform=aug_tf if use_aug_stage2 else None,
-            dist_rank=dist_rank,
-            dist_world_size=dist_world_size,
+            dist_rank=0,
+            dist_world_size=1,
         )
         model.freeze_encoder()
         model.train()
@@ -3346,8 +3344,6 @@ def _run_exp3_groupwise_impl(
                 scaler2.scale(ce_loss / float(max(1, grad_accum_steps_stage2))).backward()
                 tot_ce += float(ce_loss.detach().float().item())
                 if st2 % max(1, grad_accum_steps_stage2) == 0 or st2 == len(train_loader_s2):
-                    if is_dist:
-                        _ddp_allreduce_grads(head_params, dist.ReduceOp.AVG)
                     scaler2.step(opt2)
                     scaler2.update()
                     opt2.zero_grad(set_to_none=True)
@@ -3395,12 +3391,6 @@ def _run_exp3_groupwise_impl(
                     flush=True,
                 )
             stop_s2 = bool(max_run_sec is not None and ep2 < epochs_stage2 and (time.perf_counter() - t0) >= max_run_sec)
-            if is_dist:
-                sync2 = [stop_s2, best_val_acc2] if is_main else [False, best_val_acc2]
-                dist.broadcast_object_list(sync2, src=0)
-                stop_s2 = bool(sync2[0])
-                best_val_acc2 = float(sync2[1])
-                dist.barrier()
             if stop_s2:
                 if is_main:
                     print(
@@ -3423,8 +3413,6 @@ def _run_exp3_groupwise_impl(
     if is_main:
         log_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         _save_checkpoint_atomic(model.state_dict(), final_ckpt)
-    if is_dist:
-        dist.barrier()
     del model
     gc.collect()
     if dev.type == "cuda":
