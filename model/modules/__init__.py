@@ -31,13 +31,8 @@ if TYPE_CHECKING:
         LayoutLMv3Exit,
         LayoutLMv3ModelEE,
     )
-    from model.modules.ocr_ppdoclayout_ppocrv6small import DocumentOCR
-    from model.modules.ocr_pytesseract import TesseractOCR
     from model.modules.projector import SupConProjector
 
-  
-
-  
 _EE_EXPORTS = {
     "POSSIBLE_EXITS",
     "EXITS_PLACEMENT_PRESETS",
@@ -78,20 +73,14 @@ def __getattr__(name: str):
     if name in _LAYOUTLMV3_EXPORTS:
         from model.modules import layoutlmv3
         return getattr(layoutlmv3, name)
-    if name == "DocumentOCR":
-        from model.modules.ocr_ppdoclayout_ppocrv6small import DocumentOCR
-        return DocumentOCR
-    if name == "TesseractOCR":
-        from model.modules.ocr_pytesseract import TesseractOCR
-        return TesseractOCR
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    if name=="SupConProjector":
+    if name == "SupConProjector":
         from model.modules.projector import SupConProjector
         return SupConProjector
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     *_EE_EXPORTS,
     *_LAYOUTLMV3_EXPORTS,
-    "DocumentOCR",
-    "TesseractOCR",
+    "SupConProjector",
 ]

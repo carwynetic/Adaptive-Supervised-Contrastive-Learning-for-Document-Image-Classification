@@ -1,7 +1,7 @@
-from train_test.trainer import DICTrainer
 from train_test.evaluate import EarlyExitEvaluator
+from train_test.exp_runner import run_exp3_groupwise
 
 __all__ = [
-    "DICTrainer",
     "EarlyExitEvaluator",
+    "run_exp3_groupwise",
 ]
