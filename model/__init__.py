@@ -1,8 +1,7 @@
-from model.DIC import DIC
-from model.DIC_without_groupwise import DICWithoutGroupwise, DICOutput
+from model.DIC import DIC, DICOutput, LeanExitHead
 
 __all__ = [
     "DIC",
-    "DICWithoutGroupwise",
     "DICOutput",
+    "LeanExitHead",
 ]
